@@ -1,12 +1,17 @@
 import logging
+import asyncio
+from datetime import datetime
+from collections import deque
 from fastapi import FastAPI, Request, BackgroundTasks, HTTPException
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, HTMLResponse
 from app.config import settings
 from app.safety import is_bot_mentioned, extract_prompt, deduplicator, rate_limiter
 from app.memory import group_memory
+from app.page_manager import group_page_manager
 from app.waha_client import waha_client
 from app.notion_tool import notion_tool
 from app.agent import agent
+from app.scheduler import meeting_scheduler
 
 logging.basicConfig(
     level=getattr(logging, settings.LOG_LEVEL.upper(), logging.INFO),
@@ -15,22 +20,24 @@ logging.basicConfig(
 logger = logging.getLogger("hawky")
 
 app = FastAPI(
-    title="Hawky WhatsApp Project Management Agent",
-    version="1.0.0",
-    description="Autonomous WhatsApp agent that connects group chats with Notion PM"
+    title="Hawky Pure Notion WhatsApp PM Agent",
+    version="2.0.0",
+    description="Autonomous WhatsApp agent with single-page-per-group PM and in-page Member Roster"
 )
-
-
-from collections import deque
-from datetime import datetime
-from fastapi.responses import HTMLResponse
 
 # In-memory recent activity log (last 25 events)
 RECENT_LOGS = deque(maxlen=25)
 
 
+@app.on_event("shutdown")
+def on_shutdown():
+    """Cancel all pending meeting timers on server shutdown."""
+    meeting_scheduler.cancel_all()
+    logger.info("Hawky server stopped. All timers cleaned up.")
+
+
 async def process_whatsapp_message(payload: dict):
-    """Background worker that handles mention filtering, agent reasoning, and WhatsApp replies."""
+    """Background worker that handles mention filtering, sender resolution, agent reasoning, and WhatsApp replies."""
     log_entry = {
         "time": datetime.now().strftime("%H:%M:%S"),
         "sender": "Unknown",
@@ -40,6 +47,7 @@ async def process_whatsapp_message(payload: dict):
         "action": "Processing...",
         "reply": None,
     }
+    chat_id = ""
     try:
         data = payload.get("data") or payload
         event_type = payload.get("event") or "message"
@@ -49,26 +57,35 @@ async def process_whatsapp_message(payload: dict):
 
         message_id = data.get("id") or data.get("_data", {}).get("id", {}).get("_serialized", "")
         chat_id = data.get("from") or data.get("chatId") or ""
-        sender_name = data.get("_data", {}).get("notifyName") or data.get("author") or "Team Member"
+        author_jid = data.get("author") or data.get("participant") or data.get("from") or ""
+        raw_notify_name = data.get("_data", {}).get("notifyName") or data.get("notifyName") or "Team Member"
         body = data.get("body") or data.get("text") or data.get("caption") or ""
         has_media = data.get("hasMedia", False)
         media_url = data.get("mediaUrl") or data.get("_data", {}).get("mediaUrl")
         from_me = data.get("fromMe", False)
 
-        log_entry["sender"] = f"{sender_name} (me)" if from_me else sender_name
+        # 1. Author Name & Role Resolution via in-memory Roster
+        sender_name, sender_role = group_page_manager.resolve_sender_name(
+            chat_id=chat_id,
+            author_jid=author_jid,
+            fallback_name=raw_notify_name
+        )
+
+        display_sender = f"{sender_name} (me)" if from_me else f"{sender_name} [{sender_role}]"
+        log_entry["sender"] = display_sender
         log_entry["chat"] = chat_id
         log_entry["body"] = body
 
-        # 1. Deduplication Gate
+        # 2. Deduplication Gate
         if message_id and deduplicator.is_duplicate(message_id):
             log_entry["action"] = "Ignored (Duplicate message)"
             RECENT_LOGS.appendleft(log_entry)
             return
 
-        # 2. Always record in rolling group memory
+        # 3. Always record in rolling group memory
         group_memory.append(chat_id, sender_name, body, has_media=has_media)
 
-        # 3. Mention / Direct Target Gate
+        # 4. Mention / Direct Target Gate
         mentioned = is_bot_mentioned(payload, settings.BOT_PHONE_NUMBER)
         log_entry["is_mentioned"] = mentioned
 
@@ -78,32 +95,35 @@ async def process_whatsapp_message(payload: dict):
             logger.debug("Bot was not mentioned in message. Skipping agent processing.")
             return
 
-        # 4. Anti-Ban Rate Limiter Gate
+        # 5. Anti-Ban Rate Limiter Gate
         if rate_limiter.is_rate_limited(chat_id):
             log_entry["action"] = "Blocked (Rate limit exceeded)"
             RECENT_LOGS.appendleft(log_entry)
             logger.warning(f"Rate limit exceeded for chat {chat_id}. Dropping request.")
             return
 
-        logger.info(f"⚡ Processing mentioned prompt from {sender_name} in {chat_id}: '{body}'")
-        log_entry["action"] = "Executing LLM Agent with Notion tools..."
+        logger.info(f"⚡ Processing prompt from {sender_name} in {chat_id}: '{body}'")
+        log_entry["action"] = "Executing LLM Agent with Notion Page tools..."
 
-        # 5. Extract prompt
+        # 6. Extract prompt
         cleaned_prompt = extract_prompt(body, settings.BOT_PHONE_NUMBER)
         if not cleaned_prompt and not has_media:
             cleaned_prompt = "Hello, what can you help me with?"
 
-        # 6. Emulate human typing indicator
+        # 7. Emulate human typing indicator (with short delay for natural human feel)
         await waha_client.start_typing(chat_id)
+        await asyncio.sleep(1.0)
 
-        # 7. Fetch recent chat history
+        # 8. Fetch recent chat history
         context_history = group_memory.format_context_for_llm(chat_id)
 
-        # 8. Run LLM Agent with Intent Classification and Notion tool calling
+        # 9. Run LLM Agent with Intent Classification and Pure Notion Page PM tools
         reply_text, intent_res = await agent.run_with_intent(
             user_prompt=cleaned_prompt,
             context_history=context_history,
-            attached_media_url=media_url
+            attached_media_url=media_url,
+            chat_id=chat_id,
+            sender_name=sender_name
         )
 
         log_entry["reply"] = reply_text
@@ -111,7 +131,7 @@ async def process_whatsapp_message(payload: dict):
         log_entry["action"] = f"Success [Intent: {intent_res.intent.value}]"
         RECENT_LOGS.appendleft(log_entry)
 
-        # 9. Stop typing and send reply
+        # 10. Stop typing and send reply
         await waha_client.stop_typing(chat_id)
         await waha_client.send_text(chat_id, reply_text, reply_to=message_id)
         logger.info(f"✅ Successfully replied to {chat_id} (Intent: {intent_res.intent.value})")
@@ -121,7 +141,8 @@ async def process_whatsapp_message(payload: dict):
         log_entry["action"] = f"Error: {str(e)}"
         RECENT_LOGS.appendleft(log_entry)
         try:
-            await waha_client.stop_typing(chat_id)
+            if chat_id:
+                await waha_client.stop_typing(chat_id)
         except Exception:
             pass
 
@@ -188,7 +209,7 @@ async def view_logs_dashboard():
             <div class="header">
                 <div>
                     <h1 style="margin:0;font-size:1.5rem;">🦅 Hawky Live Request Monitor</h1>
-                    <div style="font-size:0.85rem;color:#94a3b8;margin-top:4px;">Auto-refreshes every 5 seconds</div>
+                    <div style="font-size:0.85rem;color:#94a3b8;margin-top:4px;">Pure Notion PM (Page-per-Group + In-Page Roster)</div>
                 </div>
                 <div><span class="live-dot"></span><b>ONLINE</b> (Port 8000)</div>
             </div>
@@ -207,18 +228,21 @@ async def health_check():
 
     return {
         "status": "healthy",
+        "version": "2.0.0",
         "bot_number": settings.clean_bot_id or "Not Configured",
         "llm_provider": settings.LLM_PROVIDER,
         "notion_configured": notion_ready,
         "waha_bridge": waha_status,
+        "active_groups_cached": len(group_page_manager._cache)
     }
 
 
 @app.get("/")
 async def root():
     return {
-        "service": "Hawky WhatsApp Project Management Agent",
+        "service": "Hawky Pure Notion WhatsApp PM Agent",
         "status": "online",
+        "architecture": "Zero-DB Page-per-Group + In-Page Roster",
         "endpoints": {
             "live_monitor": "GET /logs",
             "webhook": "POST /webhook",

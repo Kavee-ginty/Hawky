@@ -21,6 +21,8 @@ class Settings(BaseSettings):
     NOTION_API_KEY: Optional[str] = None
     NOTION_ACCESS_TOKEN: Optional[str] = None
     NOTION_DATABASE_ID: Optional[str] = None
+    NOTION_ROOT_PAGE_ID: Optional[str] = None
+    NOTION_PARENT_PAGE_ID: Optional[str] = None
     NOTION_MCP_SERVER_URL: str = "https://mcp.notion.com/mcp"
     NOTION_MCP_SSE_URL: str = "https://mcp.notion.com/sse"
     NOTION_MCP_TRANSPORT: str = "http"

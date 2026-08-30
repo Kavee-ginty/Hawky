@@ -51,19 +51,19 @@ class FastPathClassifier:
                     re.IGNORECASE,
                 ),
             ),
-            # 3. File & Media Attachment
+            # 3. File, Receipts & Media Attachment
             (
                 IntentType.FILE_ATTACHMENT,
                 re.compile(
-                    r"\b(attach|upload file|upload image|link file|attach to task|link media)\b",
+                    r"\b(attach|upload file|upload image|link file|attach to task|link media|receipt|invoice|bought|purchased|pdf as tasks)\b",
                     re.IGNORECASE,
                 ),
             ),
-            # 4. Task Management
+            # 4. Task Management, Assignments & Meetings
             (
                 IntentType.TASK_MANAGEMENT,
                 re.compile(
-                    r"\b(create task|add task|new task|log task|todo:?|query task|list tasks?|active tasks?|tasks? (in progress|done|blocked|not started)|mark (done|in progress|blocked)|update status|log progress|note on task)\b",
+                    r"\b(create task|add task|new task|log task|todo:?|query task|list tasks?|active tasks?|tasks? (in progress|done|blocked|not started)|mark (done|in progress|blocked)|update status|log progress|note on task|create following tasks|assign \w+|what are my tasks|my tasks|schedule (a )?(team )?meeting|set reminder|remind)\b",
                     re.IGNORECASE,
                 ),
             ),
@@ -75,19 +75,19 @@ class FastPathClassifier:
                     re.IGNORECASE,
                 ),
             ),
-            # 6. Collaboration & Team
+            # 6. Collaboration, Roster & Team
             (
                 IntentType.COLLABORATION,
                 re.compile(
-                    r"\b(comment (on|to)|add note to page|list (users|members|team)|who is (on|in)|show teams?|teamspaces?)\b",
+                    r"\b(comment (on|to)|add note to page|list (users|members|team)|who is (on|in)|show teams?|teamspaces?|tags of members|mark me as|project leader|roster)\b",
                     re.IGNORECASE,
                 ),
             ),
-            # 7. Database Administration
+            # 7. Database & Project Workspace Administration
             (
                 IntentType.DATABASE_ADMIN,
                 re.compile(
-                    r"\b(create database|new database|make database|create table|new schema|create folder)\b",
+                    r"\b(create database|new database|make database|create table|new schema|create folder|create project|always use it in this project)\b",
                     re.IGNORECASE,
                 ),
             ),

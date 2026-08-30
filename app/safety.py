@@ -62,7 +62,8 @@ rate_limiter = RateLimiter()
 def is_bot_mentioned(payload: dict, bot_phone_number: str) -> bool:
     """
     Determines if the bot is explicitly targeted in a WhatsApp message.
-    Supports both standard phone number mentions and WhatsApp LID (Linked ID) mentions.
+    Supports phone number mentions, LID mentions, natural name references ('hawky'),
+    and media messages containing expense/task keywords.
     """
     data = payload.get("data") or payload
     from_me = data.get("fromMe", False)
@@ -82,7 +83,8 @@ def is_bot_mentioned(payload: dict, bot_phone_number: str) -> bool:
 
     bot_ids.discard("")
 
-    body = data.get("body") or data.get("text") or data.get("caption") or ""
+    body = (data.get("body") or data.get("text") or data.get("caption") or "").lower()
+    has_media = data.get("hasMedia", False) or bool(data.get("mediaUrl"))
     mentioned_list = data.get("mentionedJidList") or data.get("_data", {}).get("mentionedJidList") or []
     quoted_participant = str(
         data.get("quotedMsg", {}).get("participant")
@@ -90,25 +92,29 @@ def is_bot_mentioned(payload: dict, bot_phone_number: str) -> bool:
         or ""
     )
 
-    # 1. Check text body for @<id>
+    # 1. Check text body for @<id> or name references
     has_text_mention = any(f"@{bid}" in body for bid in bot_ids)
-    if "@bot" in body.lower() or "@hawky" in body.lower():
+    if "@bot" in body or "@hawky" in body or "hawky" in body or "hawky," in body or "hawky:" in body:
         has_text_mention = True
 
-    # 2. Check mentioned JID list (e.g. ['REDACTED@lid', 'REDACTED@s.whatsapp.net'])
+    # 2. Check media with expense/task context (e.g. receipt or PDF upload in group)
+    if has_media and any(kw in body for kw in ("receipt", "invoice", "bought", "purchase", "pdf", "tasks", "attach")):
+        has_text_mention = True
+
+    # 3. Check mentioned JID list
     has_jid_mention = any(
         any(bid in str(jid) for bid in bot_ids)
         for jid in mentioned_list
     )
 
-    # 3. Check quote participant
+    # 4. Check quote participant
     has_quote_mention = any(bid in quoted_participant for bid in bot_ids)
 
     is_mentioned = has_text_mention or has_jid_mention or has_quote_mention
 
     # If message was sent from the bot's own device, only reply if explicitly tagged with @mention
     if from_me:
-        return is_mentioned
+        return is_mentioned and ("@hawky" in body or "@bot" in body or any(f"@{bid}" in body for bid in bot_ids))
 
     # Check if direct 1-on-1 message (not a group)
     chat_id = data.get("from") or data.get("chatId") or ""
@@ -119,7 +125,7 @@ def is_bot_mentioned(payload: dict, bot_phone_number: str) -> bool:
 
 
 def extract_prompt(raw_text: str, bot_phone_number: str) -> str:
-    """Strips the @mention tags (phone number, LID, @bot, @hawky) from the message."""
+    """Strips the bot @mention tags (phone number, LID, @bot, @hawky, hawky:) from the message."""
     if not raw_text:
         return ""
     from app.config import settings
@@ -131,7 +137,7 @@ def extract_prompt(raw_text: str, bot_phone_number: str) -> str:
     for bid in bot_ids:
         cleaned = re.sub(rf"@{bid}(?:@[\w\.]+)?", "", cleaned, flags=re.IGNORECASE)
 
-    cleaned = re.sub(r"@bot\b|@hawky\b", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"@bot\b|@hawky\b|^\s*hawky\s*[,:]?\s*", "", cleaned, flags=re.IGNORECASE)
     # Also strip any leading mention pattern like @1234567890 if at start
     cleaned = re.sub(r"^@\d+\s*", "", cleaned.strip())
     return cleaned.strip()

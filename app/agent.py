@@ -5,27 +5,28 @@ import httpx
 from app.config import settings
 from app.notion_tool import notion_tool
 from app.notion_mcp import notion_mcp_client
+from app.media_handler import media_handler
 from app.classifier import intent_classifier, IntentType, IntentResult
 
 logger = logging.getLogger(__name__)
 
 # System instructions for the Project Management Agent
 SYSTEM_PROMPT = """You are Hawky, an autonomous Project Management assistant active in a WhatsApp project group.
-You help the team track progress, manage tasks, search workspace docs, create database views, upload files, and collaborate via Notion.
+Each WhatsApp group has a dedicated single Notion Page where tasks, team roster, purchase receipts, and meetings are organized.
 
 Formatting Guidelines for WhatsApp:
 - Use WhatsApp markdown: *bold* for emphasis, _italic_ for notes, `code` for IDs/tags.
-- Use clear bullet points and emojis (e.g. 📌, ✅, ⏳, 🚨, 📁, 🔍, 👥).
+- Use clear bullet points and emojis (e.g. 📌, ✅, ⏳, 🚨, 📁, 🔍, 👥, 🛒, 📅).
 - Be concise, direct, and action-oriented. No unnecessary filler.
 """
 
 TOOLS_DEFINITIONS = [
-    # 1. Core PM Tools
+    # 1. Core PM & Pure Notion Page Tools
     {
         "type": "function",
         "function": {
             "name": "create_task",
-            "description": "Create a new project task in the Notion database.",
+            "description": "Create a new project task in Notion.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -43,12 +44,13 @@ TOOLS_DEFINITIONS = [
         "type": "function",
         "function": {
             "name": "query_tasks",
-            "description": "Query or list project tasks from Notion, optionally filtered by status or priority.",
+            "description": "Query or list project tasks from Notion, optionally filtered by status, priority, or assignee.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "status": {"type": "string", "description": "Filter by status: 'Not Started', 'In Progress', 'Done', 'Blocked'"},
-                    "priority": {"type": "string", "description": "Filter by priority: 'High', 'Medium', 'Low'"}
+                    "priority": {"type": "string", "description": "Filter by priority: 'High', 'Medium', 'Low'"},
+                    "assignee": {"type": "string", "description": "Filter by assigned team member"}
                 }
             }
         }
@@ -103,10 +105,186 @@ TOOLS_DEFINITIONS = [
         "type": "function",
         "function": {
             "name": "get_project_summary",
-            "description": "Get an overview breakdown of total tasks, completion status, and active priorities.",
+            "description": "Get an overview breakdown of project members, active tasks, and sections.",
             "parameters": {
                 "type": "object",
                 "properties": {}
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ensure_project_page",
+            "description": "Initialize, discover, or bind the dedicated Notion Workspace Page for this WhatsApp group.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "project_name": {"type": "string", "description": "The name of the project requested by the user, e.g. 'NutriLens'"}
+                },
+                "required": ["project_name"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "register_roster_members",
+            "description": "Register WhatsApp member tags and real names into the in-page Member Roster block.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "members": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "tag": {"type": "string", "description": "The @tag or phone number string, e.g. '@421312312'"},
+                                "name": {"type": "string", "description": "The real name of the member, e.g. 'Tharana'"},
+                                "role": {"type": "string", "description": "Optional initial role, e.g. 'Member' or 'Project Leader'"}
+                            },
+                            "required": ["tag", "name"]
+                        },
+                        "description": "List of member tags and names"
+                    }
+                },
+                "required": ["members"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "set_member_role",
+            "description": "Assign or update a team member's role (e.g. 'Project Leader') in the Notion page roster.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "member_name_or_tag": {"type": "string", "description": "The name or tag of the member, e.g. 'Ginodh'"},
+                    "role": {"type": "string", "description": "The role title to assign, e.g. 'Project Leader'"}
+                },
+                "required": ["member_name_or_tag", "role"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_group_tasks",
+            "description": "Create one or more task sections or sub-pages under the group's Notion workspace page.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "tasks": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "title": {"type": "string", "description": "Title of the task, e.g. 'Components Shopping', 'Software Development'"},
+                                "assignee": {"type": "string", "description": "Optional assignee name"},
+                                "description": {"type": "string", "description": "Optional task details or specs"}
+                            },
+                            "required": ["title"]
+                        },
+                        "description": "List of tasks to create"
+                    }
+                },
+                "required": ["tasks"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "assign_task",
+            "description": "Assign an existing task to a team member in Notion.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "task_name": {"type": "string", "description": "The title or keyword of the task, e.g. 'Components Shopping'"},
+                    "assignee_name": {"type": "string", "description": "The name of the team member to assign, e.g. 'Thesaru'"}
+                },
+                "required": ["task_name", "assignee_name"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "log_receipt_expense",
+            "description": "Record purchased items, expense totals, and attach receipt media under a shopping or components task.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "task_name": {"type": "string", "description": "The task section to log under (default: 'Components Shopping')"},
+                    "items": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string", "description": "Item name, e.g. 'Raspberry Pi', 'Batteries'"},
+                                "quantity": {"type": "integer", "description": "Quantity purchased"},
+                                "price": {"type": "number", "description": "Item price"}
+                            },
+                            "required": ["name"]
+                        },
+                        "description": "List of purchased items"
+                    },
+                    "total_amount": {"type": "number", "description": "Total purchase cost"},
+                    "currency": {"type": "string", "description": "Currency symbol or code (default: 'USD')"},
+                    "image_url": {"type": "string", "description": "Optional receipt image URL or attachment"}
+                },
+                "required": ["items"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "schedule_meeting",
+            "description": "Schedule a team meeting in the Notion workspace page and set an automatic WhatsApp reminder alert.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "Meeting topic or agenda, e.g. 'Discuss hardware implementation'"},
+                    "datetime_str": {"type": "string", "description": "Date and time string, e.g. 'tomorrow 9 am' or '2026-08-31 09:00'"},
+                    "location": {"type": "string", "description": "Meeting location, e.g. 'Sentra Court'"},
+                    "reminder_minutes": {"type": "integer", "description": "Lead time in minutes for WhatsApp reminder alert (default: 15)"}
+                },
+                "required": ["title", "datetime_str"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "add_subtasks_from_content",
+            "description": "Add actionable checklist sub-tasks (to-do blocks) into an existing task page (e.g. from PDF requirements).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "task_name": {"type": "string", "description": "Target task name, e.g. 'Software Development'"},
+                    "subtasks": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "List of sub-task checklist items"
+                    }
+                },
+                "required": ["task_name", "subtasks"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "query_member_tasks",
+            "description": "Query all tasks and subtasks assigned to a specific team member.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "member_name": {"type": "string", "description": "The name of the member, e.g. 'Makila'"}
+                },
+                "required": ["member_name"]
             }
         }
     },
@@ -329,22 +507,26 @@ TOOLS_DEFINITIONS = [
 # Map intent to allowed tool subset
 TOOL_SCOPES: Dict[IntentType, List[str]] = {
     IntentType.TASK_MANAGEMENT: [
-        "create_task", "query_tasks", "update_task_status", "log_progress"
+        "create_task", "query_tasks", "update_task_status", "log_progress",
+        "create_group_tasks", "assign_task", "query_member_tasks", "schedule_meeting", "add_subtasks_from_content"
     ],
     IntentType.WORKSPACE_SEARCH: [
-        "notion_search", "notion_fetch", "notion_query_meeting_notes"
+        "notion_search", "notion_fetch", "notion_query_meeting_notes", "query_member_tasks"
     ],
     IntentType.PROJECT_REPORTING: [
-        "get_project_summary", "notion_query_data_sources", "query_tasks"
+        "get_project_summary", "notion_query_data_sources", "query_tasks", "query_member_tasks"
     ],
     IntentType.COLLABORATION: [
-        "notion_create_comment", "notion_get_comments", "notion_get_users", "notion_get_teams"
+        "register_roster_members", "set_member_role", "notion_create_comment", "notion_get_comments",
+        "notion_get_users", "notion_get_teams", "get_project_summary", "schedule_meeting"
     ],
     IntentType.DATABASE_ADMIN: [
-        "notion_create_database", "notion_create_pages", "notion_update_page"
+        "ensure_project_page", "notion_create_database", "notion_create_pages", "notion_update_page",
+        "create_group_tasks", "register_roster_members"
     ],
     IntentType.FILE_ATTACHMENT: [
-        "attach_file_to_task", "notion_create_file_upload", "notion_create_attachment"
+        "log_receipt_expense", "add_subtasks_from_content", "attach_file_to_task",
+        "notion_create_file_upload", "notion_create_attachment", "create_group_tasks"
     ],
     IntentType.CONVERSATIONAL_HELP: [],
     IntentType.GENERAL_REASONING: [
@@ -358,22 +540,24 @@ def get_help_menu() -> str:
     return (
         "🦅 *Hawky — WhatsApp Project Assistant*\n\n"
         "Here are common ways to interact with me in this group:\n\n"
-        "📋 *Task Management:*\n"
-        "• `@Hawky create task: Mobile login flow, high priority`\n"
-        "• `@Hawky what tasks are currently in progress?`\n"
-        "• `@Hawky mark 'Mobile login flow' as Done`\n"
-        "• `@Hawky log progress on 'Auth': JWT done`\n\n"
+        "👥 *Team Roster & Roles:*\n"
+        "• `@Hawky here are member tags: @1234 Alice @5678 Bob`\n"
+        "• `@Hawky mark me as project leader`\n\n"
+        "📋 *Task Management & Assignments:*\n"
+        "• `@Hawky create tasks: Hardware, Software, Shopping`\n"
+        "• `@Hawky assign Bob for Shopping and Alice for Software`\n"
+        "• `@Hawky what are my tasks?`\n\n"
         "🔍 *Notion & Workspace Search:*\n"
         "• `@Hawky search docs for 'onboarding'`\n"
         "• `@Hawky fetch page <URL or UUID>`\n\n"
         "📊 *Reports & Standup:*\n"
-        "• `@Hawky project summary`\n"
-        "• `@Hawky standup report`\n\n"
-        "👥 *Team & Comments:*\n"
-        "• `@Hawky list team members`\n"
-        "• `@Hawky add comment to sprint page: 'Meeting at 2pm'`\n\n"
-        "📁 *Files & Media:*\n"
-        "• Tag or send a file: `@Hawky attach to task 'Design'`"
+        "• `@Hawky project summary`\n\n"
+        "🛒 *Receipts & Expenses:*\n"
+        "• Send photo: `Bought Raspberry Pi and batteries, here is receipt`\n\n"
+        "📅 *Meetings:*\n"
+        "• `@Hawky schedule team meeting tomorrow 9 am at Sentra Court`\n\n"
+        "📄 *PDF Requirements:*\n"
+        "• Attach PDF: `@Hawky add content from this pdf as tasks for Software`"
     )
 
 
@@ -385,43 +569,107 @@ def get_scoped_tools(intent: IntentType) -> List[Dict[str, Any]]:
     return [t for t in TOOLS_DEFINITIONS if t["function"]["name"] in allowed_names]
 
 
-async def execute_tool(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
-    """Dispatches tool calls across Core PM and Notion MCP tools."""
-    logger.info(f"Executing tool: {name} with args: {args}")
+async def execute_tool(name: str, args: Dict[str, Any], chat_id: str = "default", sender_name: str = "Team Member") -> Dict[str, Any]:
+    """Dispatches tool calls across Core PM, Notion MCP, and Pure Notion Page PM tools."""
+    logger.info(f"Executing tool: {name} with args: {args} for chat {chat_id}")
     clean_name = name.replace("-", "_").lower()
 
-    # Core PM Tools
-    if clean_name == "create_task":
+    if clean_name == "ensure_project_page":
+        return await notion_tool.ensure_project_page(
+            chat_id=chat_id,
+            project_name=args.get("project_name", "Project Workspace")
+        )
+    elif clean_name == "register_roster_members":
+        return await notion_tool.register_roster_members(
+            chat_id=chat_id,
+            members=args.get("members", [])
+        )
+    elif clean_name == "set_member_role":
+        target = args.get("member_name_or_tag") or sender_name
+        return await notion_tool.set_member_role(
+            chat_id=chat_id,
+            member_name_or_tag=target,
+            role=args.get("role", "Project Leader")
+        )
+    elif clean_name == "create_group_tasks":
+        return await notion_tool.create_group_tasks(
+            chat_id=chat_id,
+            tasks=args.get("tasks", [])
+        )
+    elif clean_name == "assign_task":
+        return await notion_tool.assign_task(
+            chat_id=chat_id,
+            task_name=args.get("task_name", ""),
+            assignee_name=args.get("assignee_name", "")
+        )
+    elif clean_name == "log_receipt_expense":
+        return await notion_tool.log_receipt_expense(
+            chat_id=chat_id,
+            task_name=args.get("task_name", "Components Shopping"),
+            items=args.get("items", []),
+            total_amount=float(args.get("total_amount", 0.0)),
+            currency=args.get("currency", "USD"),
+            image_url=args.get("image_url"),
+            logged_by=sender_name
+        )
+    elif clean_name == "schedule_meeting":
+        return await notion_tool.schedule_meeting(
+            chat_id=chat_id,
+            title=args.get("title", "Team Meeting"),
+            datetime_str=args.get("datetime_str", "tomorrow 9 am"),
+            location=args.get("location", "Sentra Court"),
+            reminder_minutes=int(args.get("reminder_minutes", 15)),
+            attendees=sender_name
+        )
+    elif clean_name == "add_subtasks_from_content":
+        return await notion_tool.add_subtasks_from_content(
+            chat_id=chat_id,
+            task_name=args.get("task_name", "Software Development"),
+            subtasks=args.get("subtasks", [])
+        )
+    elif clean_name == "query_member_tasks":
+        target_member = args.get("member_name") or sender_name
+        return await notion_tool.query_member_tasks(
+            chat_id=chat_id,
+            member_name=target_member
+        )
+    elif clean_name == "get_project_summary":
+        return await notion_tool.get_project_summary(chat_id=chat_id)
+    elif clean_name == "create_task":
         return await notion_tool.create_task(
             title=args.get("title", "Untitled"),
             description=args.get("description", ""),
             priority=args.get("priority", "Medium"),
             status=args.get("status", "Not Started"),
             due_date=args.get("due_date"),
+            chat_id=chat_id
         )
     elif clean_name == "query_tasks":
         return await notion_tool.query_tasks(
             status=args.get("status"),
             priority=args.get("priority"),
+            assignee=args.get("assignee"),
+            chat_id=chat_id
         )
     elif clean_name == "update_task_status":
         return await notion_tool.update_task_status(
             task_name_or_id=args.get("task_name_or_id", ""),
             new_status=args.get("new_status", "Done"),
+            chat_id=chat_id
         )
     elif clean_name == "log_progress":
         return await notion_tool.log_progress(
             task_name_or_id=args.get("task_name_or_id", ""),
             progress_note=args.get("progress_note", ""),
+            chat_id=chat_id
         )
     elif clean_name == "attach_file_to_task":
         return await notion_tool.attach_file_to_task(
             task_name_or_id=args.get("task_name_or_id", ""),
             file_url=args.get("file_url", ""),
             filename=args.get("filename", "Attachment"),
+            chat_id=chat_id
         )
-    elif clean_name == "get_project_summary":
-        return await notion_tool.get_project_summary()
 
     # Notion MCP Tools
     elif clean_name in ("notion_search", "search"):
@@ -554,12 +802,17 @@ def format_tool_fallback(fn_name: str, result: Dict[str, Any]) -> str:
 
     if "tasks" in result:
         tasks = result.get("tasks", [])
+        member = result.get("member", "Team Member")
         if not tasks:
-            return "📌 No tasks found."
-        lines = [f"📋 *Project Tasks ({len(tasks)} found):*"]
+            return f"📌 *{member}*, you currently have no assigned tasks in Notion."
+        lines = [f"📋 *Tasks assigned to {member}:*"]
         for t in tasks:
-            emoji = "✅" if t.get('status') == "Done" else ("⏳" if t.get('status') == "In Progress" else "📌")
-            lines.append(f"{emoji} *{t.get('title')}* (`{t.get('status')}` | `{t.get('priority')}`)")
+            lines.append(f"\n📌 *{t.get('title')}*")
+            subtasks = t.get("subtasks", [])
+            for st in subtasks:
+                box = "☑️" if (isinstance(st, dict) and st.get("done")) else "◻️"
+                text = st.get("task") if isinstance(st, dict) else str(st)
+                lines.append(f"  {box} {text}")
         return "\n".join(lines)
 
     if "summary" in result:
@@ -583,36 +836,37 @@ def format_tool_fallback(fn_name: str, result: Dict[str, Any]) -> str:
     if "message" in result:
         return f"✅ {result['message']}"
 
-    return "✅ Tool executed successfully."
+    return "✅ Request processed successfully."
 
 
 class ProjectAgent:
-    """Orchestrates LLM inference with Intent Classification and Tool Scoping."""
-
-    async def run(
-        self,
-        user_prompt: str,
-        context_history: str = "",
-        attached_media_url: Optional[str] = None,
-        intent_result: Optional[IntentResult] = None,
-    ) -> str:
-        reply_text, _ = await self.run_with_intent(
-            user_prompt=user_prompt,
-            context_history=context_history,
-            attached_media_url=attached_media_url,
-            intent_result=intent_result,
-        )
-        return reply_text
+    """Orchestrates LLM inference with In-Page Notion tools and multimodal capabilities."""
 
     async def run_with_intent(
         self,
         user_prompt: str,
         context_history: str = "",
         attached_media_url: Optional[str] = None,
+        chat_id: str = "default",
+        sender_name: str = "Team Member",
         intent_result: Optional[IntentResult] = None,
     ) -> Tuple[str, IntentResult]:
-        """Runs the agent, dynamically scoping tools based on detected intent."""
-        # 1. Intent Classification
+        """Runs the agent, dynamically scoping tools and ingesting media."""
+        # 1. Multimodal pre-processing (Receipt OCR or PDF task breakdown)
+        media_context = ""
+        if attached_media_url:
+            raw_bytes, c_type = await media_handler.download_media(attached_media_url)
+            if raw_bytes:
+                if "image" in c_type or attached_media_url.endswith((".jpg", ".jpeg", ".png")):
+                    receipt_data = await media_handler.parse_receipt_image(raw_bytes, c_type or "image/jpeg")
+                    if receipt_data.get("success"):
+                        media_context = f"\n[RECEIPT OCR DATA: {json.dumps(receipt_data)}]"
+                elif "pdf" in c_type or attached_media_url.endswith(".pdf"):
+                    pdf_data = await media_handler.parse_pdf_tasks(raw_bytes)
+                    if pdf_data.get("success"):
+                        media_context = f"\n[PDF EXTRACTED TASKS: {json.dumps(pdf_data)}]"
+
+        # 2. Intent Classification
         if intent_result is None:
             intent_result = await intent_classifier.classify(
                 prompt=user_prompt,
@@ -620,17 +874,17 @@ class ProjectAgent:
                 has_media=bool(attached_media_url),
             )
 
-        # 2. Fast-Path Conversational Return
+        # 3. Fast-Path Conversational Return
         if intent_result.intent == IntentType.CONVERSATIONAL_HELP and intent_result.tier == "fast_path":
             clean_p = user_prompt.strip().lower()
             if any(w in clean_p for w in ("help", "menu", "commands", "what can you do", "who are you")):
                 return get_help_menu(), intent_result
             elif any(w in clean_p for w in ("hi", "hello", "hey")):
-                return "👋 Hello! I am *Hawky*, your project management assistant. Tag me with tasks, search queries, or type `@Hawky help` to see all commands!", intent_result
+                return f"👋 Hello! I am *Hawky*, your project management assistant. Tag me with tasks, search queries, or type `@Hawky help` to see all commands!", intent_result
             elif "ping" in clean_p or "test" in clean_p:
                 return "🏓 Pong! Hawky is active and connected to Notion.", intent_result
 
-        # 3. Dynamic Tool Scoping
+        # 4. Dynamic Tool Scoping
         scoped_tools = get_scoped_tools(intent_result.intent)
         logger.info(f"🎯 Dynamic Tool Scoping: Intent={intent_result.intent.value}, Active Tools Count={len(scoped_tools)}")
 
@@ -641,84 +895,28 @@ class ProjectAgent:
         user_full_message = ""
         if context_history:
             user_full_message += f"--- RECENT GROUP CHAT CONTEXT ---\n{context_history}\n--- END CHAT CONTEXT ---\n\n"
-        
-        user_full_message += f"USER INSTRUCTION: {user_prompt}"
-        if attached_media_url:
+
+        user_full_message += f"[Current Sender: {sender_name} | Chat ID: {chat_id}]\nUSER INSTRUCTION: {user_prompt}"
+        if media_context:
+            user_full_message += media_context
+        elif attached_media_url:
             user_full_message += f"\n[ATTACHED MEDIA URL: {attached_media_url}]"
 
         messages.append({"role": "user", "content": user_full_message})
 
         if settings.LLM_PROVIDER.lower() == "openai" or (not settings.GEMINI_API_KEY and settings.OPENAI_API_KEY):
-            reply = await self._run_openai(messages, tools=scoped_tools)
+            reply = await self._run_openai(messages, tools=scoped_tools, chat_id=chat_id, sender_name=sender_name)
         else:
-            reply = await self._run_gemini(messages, tools=scoped_tools)
+            reply = await self._run_gemini(messages, tools=scoped_tools, chat_id=chat_id, sender_name=sender_name)
 
         return reply, intent_result
 
-    async def _run_openai(self, messages: List[Dict[str, Any]], tools: List[Dict[str, Any]]) -> str:
-        """Runs the agent using OpenAI-compatible API with scoped tools."""
-        if not settings.OPENAI_API_KEY:
-            return "⚠️ *Configuration Error*: OPENAI_API_KEY is not set in .env."
-
-        model = settings.LLM_MODEL or "gpt-4o"
-        url = "https://api.openai.com/v1/chat/completions"
-        headers = {
-            "Authorization": f"Bearer {settings.OPENAI_API_KEY}",
-            "Content-Type": "application/json",
-        }
-
-        payload: Dict[str, Any] = {
-            "model": model,
-            "messages": messages,
-        }
-        if tools:
-            payload["tools"] = tools
-            payload["tool_choice"] = "auto"
-
-        async with httpx.AsyncClient(timeout=45.0) as client:
-            resp = await client.post(url, json=payload, headers=headers)
-            if resp.status_code != 200:
-                logger.error(f"OpenAI error [{resp.status_code}]: {resp.text}")
-                return f"⚠️ LLM Error: {resp.text}"
-
-            data = resp.json()
-            choice = data["choices"][0]["message"]
-            tool_calls = choice.get("tool_calls", [])
-            if not tool_calls:
-                return choice.get("content", "Done.")
-
-            messages.append(choice)
-            last_tool_result = {}
-            for tool_call in tool_calls:
-                fn_name = tool_call["function"]["name"]
-                try:
-                    fn_args = json.loads(tool_call["function"]["arguments"])
-                except Exception:
-                    fn_args = {}
-
-                last_tool_result = await execute_tool(fn_name, fn_args)
-                messages.append({
-                    "role": "tool",
-                    "tool_call_id": tool_call["id"],
-                    "name": fn_name,
-                    "content": json.dumps(last_tool_result),
-                })
-
-            followup_resp = await client.post(
-                url,
-                json={"model": model, "messages": messages},
-                headers=headers
-            )
-            if followup_resp.status_code == 200:
-                return followup_resp.json()["choices"][0]["message"]["content"]
-            return format_tool_fallback(tool_calls[0]["function"]["name"], last_tool_result)
-
-    async def _run_gemini(self, messages: List[Dict[str, Any]], tools: List[Dict[str, Any]]) -> str:
+    async def _run_gemini(self, messages: List[Dict[str, Any]], tools: List[Dict[str, Any]], chat_id: str, sender_name: str) -> str:
         """Runs the agent using Google Gemini native REST endpoint with scoped tools."""
         if not settings.GEMINI_API_KEY:
             return "⚠️ *Configuration Error*: GEMINI_API_KEY is not set in .env."
 
-        model = settings.LLM_MODEL or "gemini-flash-lite-latest"
+        model = settings.LLM_MODEL or "gemini-2.0-flash"
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         headers = {
             "x-goog-api-key": settings.GEMINI_API_KEY,
@@ -770,7 +968,7 @@ class ProjectAgent:
             first_call = tool_calls[0]
             fn_name = first_call["name"]
             fn_args = first_call.get("args", {})
-            tool_result = await execute_tool(fn_name, fn_args)
+            tool_result = await execute_tool(fn_name, fn_args, chat_id=chat_id, sender_name=sender_name)
 
             # Send tool response back to Gemini
             contents.append({
@@ -806,6 +1004,64 @@ class ProjectAgent:
                 logger.error(f"Gemini followup call error: {e}")
 
             return format_tool_fallback(fn_name, tool_result)
+
+    async def _run_openai(self, messages: List[Dict[str, Any]], tools: List[Dict[str, Any]], chat_id: str, sender_name: str) -> str:
+        """Runs the agent using OpenAI-compatible API with scoped tools."""
+        if not settings.OPENAI_API_KEY:
+            return "⚠️ *Configuration Error*: OPENAI_API_KEY is not set in .env."
+
+        model = settings.LLM_MODEL or "gpt-4o"
+        url = "https://api.openai.com/v1/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {settings.OPENAI_API_KEY}",
+            "Content-Type": "application/json",
+        }
+
+        payload: Dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+        }
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
+
+        async with httpx.AsyncClient(timeout=45.0) as client:
+            resp = await client.post(url, json=payload, headers=headers)
+            if resp.status_code != 200:
+                logger.error(f"OpenAI error [{resp.status_code}]: {resp.text}")
+                return f"⚠️ LLM Error: {resp.text}"
+
+            data = resp.json()
+            choice = data["choices"][0]["message"]
+            tool_calls = choice.get("tool_calls", [])
+            if not tool_calls:
+                return choice.get("content", "Done.")
+
+            messages.append(choice)
+            last_tool_result = {}
+            for tool_call in tool_calls:
+                fn_name = tool_call["function"]["name"]
+                try:
+                    fn_args = json.loads(tool_call["function"]["arguments"])
+                except Exception:
+                    fn_args = {}
+
+                last_tool_result = await execute_tool(fn_name, fn_args, chat_id=chat_id, sender_name=sender_name)
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": tool_call["id"],
+                    "name": fn_name,
+                    "content": json.dumps(last_tool_result),
+                })
+
+            followup_resp = await client.post(
+                url,
+                json={"model": model, "messages": messages},
+                headers=headers
+            )
+            if followup_resp.status_code == 200:
+                return followup_resp.json()["choices"][0]["message"]["content"]
+            return format_tool_fallback(tool_calls[0]["function"]["name"], last_tool_result)
 
 
 agent = ProjectAgent()
