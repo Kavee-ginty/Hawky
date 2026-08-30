@@ -19,11 +19,13 @@ Key Tool Rules:
 1. When a user reports purchases, buying items, expenses, or shares a NEW receipt image to record, ALWAYS use the `log_receipt_expense` tool to record the itemized items, quantities, total cost, and receipt under the target task. Do NOT call `notion_create_file_upload`.
 2. When a user asks to VIEW, SHOW, FIND, or CHECK receipts (e.g. 'show me the receipt for Mini PC', 'what receipts are logged?'), ALWAYS use the `query_receipts` tool. NEVER call `log_receipt_expense` when the user is querying existing receipts.
 3. When a user provides requirements, specs, or PDF content to add as tasks, use `add_subtasks_from_content`.
-4. When a user asks about their tasks or task statuses (e.g. 'what are my tasks?', 'Status of them?'), use `query_member_tasks` or `query_tasks` to read real-time statuses from Notion.
+4. When a user asks about their tasks or everyone's tasks (e.g. 'what are my tasks?', 'whats everyone's tasks', 'list all tasks'), use `query_member_tasks` (for individual) or `query_tasks` (for all/everyone) to read real-time statuses from Notion. Do NOT call `get_project_summary` when the user asks to list tasks.
 5. When a user updates, marks done/in-progress/blocked, or changes task status (e.g. 'mark task 1 as done', 'Dimanya finished task 2', 'update status'), ALWAYS use `update_task` or `update_task_status` to persist the status update in Notion.
-6. When a user schedules a meeting, use `schedule_meeting`.
+6. When a user asks to DELETE, REMOVE, or DROP a task (e.g. 'Delete "sleep 8 hours" from tasks', 'Remove task 2'), ALWAYS use `delete_task` to archive the task in Notion.
+7. When a user schedules a meeting, use `schedule_meeting`.
 
 Formatting Guidelines for WhatsApp:
+- ALWAYS number tasks in output lists (e.g. `1. 📌 Task Name — Status [Assignee: Name]`, `2. 📌 ...`) so members can easily reference them by number.
 - Use WhatsApp markdown: *bold* for emphasis, _italic_ for notes, `code` for IDs/tags.
 - Use clear bullet points and emojis (e.g. 📌, ✅, ⏳, 🚨, 📁, 🔍, 👥, 🛒, 📅).
 - Always show status indicators clearly: *Done ✅*, *In Progress 🔄*, *Not Started ⏳*, *Blocked 🚨*.
@@ -54,8 +56,23 @@ TOOLS_DEFINITIONS = [
     {
         "type": "function",
         "function": {
+            "name": "delete_task",
+            "description": "Delete or archive an existing project task or subtask from Notion. Use this when the user asks to delete, remove, or drop a task (e.g. 'Delete sleep 8 hours from tasks' or 'Remove task 2').",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "task_name_or_id": {"type": "string", "description": "The title, keyword, or task number of the task to delete"},
+                    "quoted_context": {"type": "string", "description": "Optional text of the quoted message containing the task list"}
+                },
+                "required": ["task_name_or_id"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "query_tasks",
-            "description": "Query or list project tasks from Notion, optionally filtered by status, priority, or assignee.",
+            "description": "Query or list project tasks from Notion, optionally filtered by status, priority, or assignee. Use this when user asks for 'everyone's tasks' or all project tasks.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -70,7 +87,7 @@ TOOLS_DEFINITIONS = [
         "type": "function",
         "function": {
             "name": "update_task",
-            "description": "Update, edit, or rename an existing task or subtask's title, description, status, or assignee in Notion. Use this when the user asks to change, edit, rename, or update a task/subtask (e.g. 'Change task 3 as Drink 2 litres of water').",
+            "description": "Update, edit, or rename an existing task or subtask's title, description, status, or assignee in Notion. Use this when the user asks to change, edit, rename, or update a task/subtask (e.g. 'Change task 3 as Drink 2 litres of water' or 'Mark task 2 as completed').",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -583,7 +600,7 @@ TOOL_SCOPES: Dict[IntentType, List[str]] = {
         "get_action_history", "undo_changes"
     ],
     IntentType.TASK_MANAGEMENT: [
-        "create_task", "query_tasks", "update_task", "update_task_status", "log_progress",
+        "create_task", "delete_task", "query_tasks", "update_task", "update_task_status", "log_progress",
         "create_group_tasks", "assign_task", "query_member_tasks", "query_receipts", "schedule_meeting", "add_subtasks_from_content",
         "undo_changes", "get_action_history"
     ],
@@ -599,7 +616,7 @@ TOOL_SCOPES: Dict[IntentType, List[str]] = {
     ],
     IntentType.DATABASE_ADMIN: [
         "ensure_project_page", "notion_create_database", "notion_create_pages", "notion_update_page",
-        "create_group_tasks", "register_roster_members", "undo_changes"
+        "create_group_tasks", "delete_task", "register_roster_members", "undo_changes"
     ],
     IntentType.FILE_ATTACHMENT: [
         "log_receipt_expense", "query_receipts", "add_subtasks_from_content", "attach_file_to_task",
@@ -744,6 +761,13 @@ async def execute_tool(
             due_date=args.get("due_date"),
             assignee=args.get("assignee"),
             chat_id=chat_id
+        )
+    elif clean_name in ("delete_task", "remove_task", "archive_task"):
+        return await notion_tool.delete_task(
+            task_name_or_id=args.get("task_name_or_id", ""),
+            quoted_context=args.get("quoted_context", ""),
+            chat_id=chat_id,
+            message_id=message_id
         )
     elif clean_name == "query_tasks":
         return await notion_tool.query_tasks(
@@ -950,18 +974,20 @@ def format_tool_fallback(fn_name: str, result: Dict[str, Any]) -> str:
         project_name = result.get("project_name", "Workspace")
         if not tasks:
             return f"📌 *{member}*, you currently have no assigned tasks in Notion." if member else f"📌 No active tasks found in '{project_name}'."
-        header = f"📋 *Tasks assigned to {member}:*" if member else f"📋 *Tasks in '{project_name}' ({len(tasks)} found):*"
+        header = f"📋 *Tasks assigned to {member} ({len(tasks)}):*" if member else f"📋 *Tasks in '{project_name}' ({len(tasks)} found):*"
         lines = [header]
-        for t in tasks:
-            status_tag = f" — *{t.get('status')}*" if t.get("status") else ""
-            lines.append(f"\n📌 *{t.get('title')}*{status_tag}")
+        for idx, t in enumerate(tasks, start=1):
+            status_val = t.get("status", "Not Started")
+            status_emoji = "✅" if status_val.lower() == "done" else ("🔄" if status_val.lower() in ("in progress", "working") else ("🚨" if status_val.lower() == "blocked" else "⏳"))
+            assignee_tag = f" [Assignee: *{t['assignee']}*]" if t.get("assignee") and t["assignee"] != "Unassigned" and not member else ""
+            lines.append(f"\n{idx}. 📌 *{t.get('title')}*{assignee_tag} — *{status_val} {status_emoji}*")
             subtasks = t.get("subtasks", [])
             for st in subtasks:
                 is_done = isinstance(st, dict) and st.get("done")
                 box = "✅" if is_done else "⏳"
                 text = st.get("task") if isinstance(st, dict) else str(st)
                 st_state = " — *Done*" if is_done else " — _Not Started_"
-                lines.append(f"  {box} {text}{st_state}")
+                lines.append(f"   {box} {text}{st_state}")
         return "\n".join(lines)
 
     if "summary" in result:
@@ -1164,8 +1190,8 @@ class ProjectAgent:
                 fn_args = tc.get("args", {})
                 last_fn_name = fn_name
 
-                # Inject quoted context for task updates if missing
-                if fn_name in ("update_task", "update_task_status") and not fn_args.get("quoted_context") and quoted_info:
+                # Inject quoted context for task updates and deletions if missing
+                if fn_name in ("update_task", "update_task_status", "delete_task", "remove_task") and not fn_args.get("quoted_context") and quoted_info:
                     fn_args["quoted_context"] = quoted_info.get("quoted_body", "")
 
                 tool_result = await execute_tool(fn_name, fn_args, chat_id=chat_id, sender_name=sender_name, message_id=message_id, author_jid=author_jid)
@@ -1184,7 +1210,7 @@ class ProjectAgent:
             # Send tool responses back to Gemini
             contents.append(content)
             contents.append({
-                "role": "function",
+                "role": "user",
                 "parts": function_response_parts
             })
 
@@ -1260,8 +1286,8 @@ class ProjectAgent:
                 except Exception:
                     fn_args = {}
 
-                # Inject quoted context for task updates if missing
-                if fn_name in ("update_task", "update_task_status") and not fn_args.get("quoted_context") and quoted_info:
+                # Inject quoted context for task updates and deletions if missing
+                if fn_name in ("update_task", "update_task_status", "delete_task", "remove_task") and not fn_args.get("quoted_context") and quoted_info:
                     fn_args["quoted_context"] = quoted_info.get("quoted_body", "")
 
                 last_tool_result = await execute_tool(fn_name, fn_args, chat_id=chat_id, sender_name=sender_name, message_id=message_id, author_jid=author_jid)

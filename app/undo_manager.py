@@ -307,6 +307,18 @@ class UndoManager:
                     else:
                         errors.append(f"Could not restore roster: {res.get('error')}")
 
+                elif action_type == "DELETE_TASK":
+                    res = await notion_tool.rollback_deleted_task(
+                        page_id=data.get("page_id"),
+                        block_id=data.get("block_id"),
+                        title=data.get("title", ""),
+                        chat_id=chat_id
+                    )
+                    if res.get("success"):
+                        undone_actions.append(f"Restored deleted task: '*{data.get('title', 'Task')}*'")
+                    else:
+                        errors.append(f"Could not restore deleted task: {res.get('error')}")
+
                 elif action_type == "UPDATE_TASK":
                     res = await notion_tool.rollback_task_update(
                         chat_id=chat_id,

@@ -145,14 +145,7 @@ class GroupPageManager:
                 "object": "block",
                 "type": "paragraph",
                 "paragraph": {
-                    "rich_text": [{"type": "text", "text": {"content": "_Tasks, shopping lists, and development specs will be recorded below._"}}]
-                }
-            },
-            {
-                "object": "block",
-                "type": "heading_2",
-                "heading_2": {
-                    "rich_text": [{"type": "text", "text": {"content": "📅 Meetings & Schedule"}}]
+                    "rich_text": [{"type": "text", "text": {"content": "_Tasks, shopping lists, and development sub-pages will be recorded below._"}}]
                 }
             }
         ]

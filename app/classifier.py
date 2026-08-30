@@ -98,7 +98,7 @@ class FastPathClassifier:
             (
                 IntentType.TASK_MANAGEMENT,
                 re.compile(
-                    r"\b(create task|add task|new task|log task|todo:?|query task|list tasks?|active tasks?|tasks? (in progress|done|blocked|not started)|mark (done|in progress|blocked)|update status|log progress|note on task|create following tasks|assign \w+|what are my tasks|my tasks|schedule (a )?(team )?meeting|set reminder|remind|change (the )?task|edit (the )?task|update (the )?task|rename (the )?task|modify (the )?task|delete (the )?task|remove (the )?task|replace (the )?task)\b",
+                    r"\b(create task|add task|new task|log task|todo:?|query task|list tasks?|active tasks?|tasks? (in progress|done|blocked|not started)|mark (?:task \d+|[\w\s]+)?\s*(?:as )?(?:done|completed|finished|in progress|blocked)|update status|log progress|note on task|create following tasks|assign \w+|what are my tasks|my tasks|everyone'?s tasks|all tasks|all the tasks|tasks of \w+|whats tasks of \w+|whats \w+'s tasks|what are \w+'s tasks|schedule (a )?(team )?meeting|set reminder|remind|change (the )?task|edit (the )?task|update (the )?task|rename (the )?task|modify (the )?task|delete (the )?task|delete [\"'].*?[\"']|delete .*? from tasks|remove (the )?task|remove [\"'].*?[\"']|remove .*? from tasks|replace (the )?task)\b",
                     re.IGNORECASE,
                 ),
             ),

@@ -752,9 +752,13 @@ class NotionPMTool:
                                         page_status = "Not Started"
                                 else:
                                     page_status = "Not Started"
+                            else:
+                                page_status = re.sub(r"[✅🔄🚨⏳]", "", page_status).strip()
 
+                            clean_title = p_title.split("[Assignee:")[0].strip()
                             assigned_tasks.append({
-                                "title": p_title,
+                                "title": clean_title,
+                                "full_title": p_title,
                                 "status": page_status,
                                 "page_id": child_page_id,
                                 "page_url": f"https://notion.so/{child_page_id}",
@@ -766,6 +770,8 @@ class NotionPMTool:
                         if any(a in b_text.lower() for a in aliases):
                             assigned_tasks.append({
                                 "title": b_text,
+                                "full_title": b_text,
+                                "status": "Not Started",
                                 "subtasks": []
                             })
 
@@ -774,9 +780,12 @@ class NotionPMTool:
                     for b in blocks:
                         if b.get("type") == "child_page":
                             p_title = b.get("child_page", {}).get("title", "")
+                            clean_title = p_title.split("[Assignee:")[0].strip()
                             child_page_id = b.get("id").replace("-", "")
                             assigned_tasks.append({
-                                "title": p_title,
+                                "title": clean_title,
+                                "full_title": p_title,
+                                "status": "Not Started",
                                 "page_id": child_page_id,
                                 "page_url": f"https://notion.so/{child_page_id}",
                                 "subtasks": []
@@ -793,7 +802,7 @@ class NotionPMTool:
             return {"success": False, "error": str(e)}
 
     async def get_project_summary(self, chat_id: str = "") -> Dict[str, Any]:
-        """Provides a high-level summary of the group's Notion workspace page."""
+        """Provides a high-level summary of the group's Notion workspace page (members + tasks breakdown)."""
         page_id, title = await group_page_manager.get_or_create_group_page(chat_id or "default")
         if not page_id:
             return {"success": False, "error": "Notion page not found."}
@@ -801,12 +810,29 @@ class NotionPMTool:
         cached_entry = group_page_manager._cache.get(chat_id, {})
         members = list(cached_entry.get("members", {}).values())
 
+        # Fetch active tasks
+        tasks_res = await self.query_tasks(chat_id=chat_id or "default")
+        tasks = tasks_res.get("tasks", [])
+
+        status_counts: Dict[str, int] = {}
+        for t in tasks:
+            st = t.get("status", "Not Started")
+            status_counts[st] = status_counts.get(st, 0) + 1
+
+        summary_data = {
+            "total_tasks": len(tasks),
+            "by_status": status_counts,
+            "tasks": tasks
+        }
+
         return {
             "success": True,
             "project_name": title,
             "members_count": len(members),
             "members": members,
-            "message": f"Project '{title}' has {len(members)} registered members."
+            "summary": summary_data,
+            "tasks": tasks,
+            "message": f"Project '{title}' has {len(members)} registered members and {len(tasks)} tasks."
         }
 
     # Undo & Rollback Handlers
@@ -905,6 +931,26 @@ class NotionPMTool:
         """Restores previous members roster in Notion and local cache."""
         cached_entry = group_page_manager._cache.get(chat_id, {})
         cached_entry["members"] = previous_members
+        return {"success": True}
+
+    async def rollback_deleted_task(self, page_id: Optional[str] = None, block_id: Optional[str] = None, title: str = "", chat_id: str = "") -> Dict[str, Any]:
+        """Restores an archived/deleted task page or block in Notion."""
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            if page_id:
+                try:
+                    await client.patch(
+                        f"https://api.notion.com/v1/pages/{page_id.replace('-', '')}",
+                        headers=self.headers,
+                        json={"archived": False}
+                    )
+                    return {"success": True}
+                except Exception as e:
+                    logger.error(f"Failed to unarchive page {page_id}: {e}")
+            elif title and chat_id:
+                await self.create_group_tasks(chat_id, [{"title": title}])
+                return {"success": True}
+        return {"success": True}
+
     async def rollback_task_update(
         self,
         chat_id: str,
@@ -961,6 +1007,132 @@ class NotionPMTool:
                     logger.error(f"Failed to rollback block content: {e}")
         return {"success": True}
 
+    async def delete_task(
+        self,
+        task_name_or_id: str,
+        quoted_context: str = "",
+        chat_id: str = "default",
+        message_id: str = ""
+    ) -> Dict[str, Any]:
+        """Archives or deletes an existing task or subtask in Notion."""
+        page_id, _ = await group_page_manager.get_or_create_group_page(chat_id or "default")
+        if not page_id:
+            return {"success": False, "error": "Group Notion page not found."}
+
+        clean_page_id = page_id.replace("-", "")
+
+        resolved_target = task_name_or_id.strip()
+        quoted_num_match = re.search(r"\b(?:task\s*)?(\d+)\b", task_name_or_id, re.IGNORECASE)
+        target_index = int(quoted_num_match.group(1)) if quoted_num_match else None
+
+        if target_index and quoted_context:
+            lines = [l.strip() for l in quoted_context.strip().split("\n") if l.strip()]
+            for line in lines:
+                m = re.match(rf"^\s*{target_index}[\.\)]\s*(.*?)(?:\s*[\(\[].*?[\)\]]|\s*-\s*.*)?$", line, re.IGNORECASE)
+                if m:
+                    extracted = m.group(1).strip()
+                    if extracted:
+                        resolved_target = extracted
+                        break
+            if resolved_target == task_name_or_id.strip():
+                task_lines = [
+                    l for l in lines
+                    if re.search(r"^(?:[📌•\-\*\d\.\)]|✅|⏳|🚨|🔄)", l) or re.search(r"[\(\[].*?(?:Not Started|In Progress|Done|Blocked).*?[\)\]]", l, re.IGNORECASE)
+                ]
+                candidate_lines = task_lines if task_lines else lines
+                if 1 <= target_index <= len(candidate_lines):
+                    cand = candidate_lines[target_index - 1]
+                    cand_clean = re.sub(r"^[\s📌✅⏳🚨•\-\*\d\.\)\:]+", "", cand).strip()
+                    cand_clean = re.sub(r"[\(\[].*?[\)\]]", "", cand_clean).strip()
+                    if cand_clean:
+                        resolved_target = cand_clean
+
+        # Clean target string (remove quotes, leading task/the task)
+        resolved_target = re.sub(r'^(?:the\s+)?task\s+["\']?|["\']$', '', resolved_target, flags=re.IGNORECASE).strip()
+
+        try:
+            async with httpx.AsyncClient(timeout=20.0) as client:
+                resp = await client.get(f"https://api.notion.com/v1/blocks/{clean_page_id}/children?page_size=50", headers=self.headers)
+                root_blocks = resp.json().get("results", []) if resp.status_code == 200 else []
+
+                child_page_idx = 0
+                for b in root_blocks:
+                    if b.get("type") == "child_page":
+                        child_page_idx += 1
+                        p_title = b.get("child_page", {}).get("title", "")
+                        clean_p_title = p_title.split("[Assignee:")[0].strip()
+                        child_page_id = b.get("id").replace("-", "")
+
+                        is_match = (
+                            (target_index and child_page_idx == target_index)
+                            or (resolved_target.lower() in clean_p_title.lower() or clean_p_title.lower() in resolved_target.lower())
+                            or (resolved_target.lower() in p_title.lower())
+                        )
+
+                        if is_match:
+                            arch_resp = await client.patch(
+                                f"https://api.notion.com/v1/pages/{child_page_id}",
+                                headers=self.headers,
+                                json={"archived": True}
+                            )
+                            if arch_resp.status_code in (200, 201):
+                                from app.undo_manager import undo_manager
+                                undo_manager.record_mutation(
+                                    chat_id=chat_id,
+                                    message_id=message_id,
+                                    action_type="DELETE_TASK",
+                                    description=f"Deleted task '{clean_p_title}'",
+                                    rollback_data={
+                                        "target_type": "page",
+                                        "page_id": child_page_id,
+                                        "title": p_title
+                                    }
+                                )
+                                return {
+                                    "success": True,
+                                    "task_name": clean_p_title,
+                                    "message": f"Task '*{clean_p_title}*' has been removed from Notion."
+                                }
+
+                # Also check to_do blocks on root page
+                root_todo_idx = 0
+                for b in root_blocks:
+                    if b.get("type") == "to_do":
+                        root_todo_idx += 1
+                        b_id = b.get("id").replace("-", "")
+                        b_text = "".join(t.get("plain_text", "") for t in b.get("to_do", {}).get("rich_text", []))
+
+                        is_match = (
+                            (target_index and root_todo_idx == target_index)
+                            or (resolved_target.lower() in b_text.lower() or b_text.lower() in resolved_target.lower())
+                        )
+
+                        if is_match:
+                            del_resp = await client.delete(f"https://api.notion.com/v1/blocks/{b_id}", headers=self.headers)
+                            if del_resp.status_code in (200, 204):
+                                from app.undo_manager import undo_manager
+                                undo_manager.record_mutation(
+                                    chat_id=chat_id,
+                                    message_id=message_id,
+                                    action_type="DELETE_TASK",
+                                    description=f"Deleted task block '{b_text}'",
+                                    rollback_data={
+                                        "target_type": "block",
+                                        "block_id": b_id,
+                                        "title": b_text
+                                    }
+                                )
+                                return {
+                                    "success": True,
+                                    "task_name": b_text,
+                                    "message": f"Task '*{b_text}*' has been removed from Notion."
+                                }
+
+                return {"success": False, "error": f"Task '{resolved_target}' was not found in Notion."}
+        except Exception as e:
+            logger.exception(f"Error deleting task: {e}")
+            return {"success": False, "error": str(e)}
+
     async def update_task(
         self,
         task_name_or_id: str,
@@ -985,31 +1157,63 @@ class NotionPMTool:
         target_index = int(quoted_num_match.group(1)) if quoted_num_match else None
 
         if target_index and quoted_context:
-            # Look for numbered lines in quoted context, e.g. "1. Task A", "2. Task B", "3. Drink 5 litres of water"
-            lines = quoted_context.strip().split("\n")
+            lines = [l.strip() for l in quoted_context.strip().split("\n") if l.strip()]
             for line in lines:
-                m = re.match(rf"^\s*{target_index}[\.\)]\s*(.*?)(?:\s*-\s*(?:Done|In Progress|Not Started|Blocked)[^\n]*)?$", line.strip(), re.IGNORECASE)
+                m = re.match(rf"^\s*{target_index}[\.\)]\s*(.*?)(?:\s*[\(\[].*?[\)\]]|\s*-\s*.*)?$", line, re.IGNORECASE)
                 if m:
                     extracted = m.group(1).strip()
                     if extracted:
                         resolved_old_title = extracted
                         break
+            if resolved_old_title == task_name_or_id.strip():
+                task_lines = [
+                    l for l in lines
+                    if re.search(r"^(?:[📌•\-\*\d\.\)]|✅|⏳|🚨|🔄)", l) or re.search(r"[\(\[].*?(?:Not Started|In Progress|Done|Blocked).*?[\)\]]", l, re.IGNORECASE)
+                ]
+                candidate_lines = task_lines if task_lines else lines
+                if 1 <= target_index <= len(candidate_lines):
+                    cand = candidate_lines[target_index - 1]
+                    cand_clean = re.sub(r"^[\s📌✅⏳🚨•\-\*\d\.\)\:]+", "", cand).strip()
+                    cand_clean = re.sub(r"[\(\[].*?[\)\]]", "", cand_clean).strip()
+                    if cand_clean:
+                        resolved_old_title = cand_clean
 
-        # If new_title not given, try to extract from task_name_or_id if user said e.g. "Change task 3 as 'Drink 2 litres of water'"
+        # Clean resolved old title (remove quotes, leading task/the task)
+        resolved_old_title = re.sub(r'^(?:the\s+)?task\s+["\']?|["\']$', '', resolved_old_title, flags=re.IGNORECASE).strip()
+
+        # Status keyword mapping
+        status_keywords = {
+            "done": "Done",
+            "completed": "Done",
+            "finished": "Done",
+            "in progress": "In Progress",
+            "working": "In Progress",
+            "not started": "Not Started",
+            "blocked": "Blocked"
+        }
+        if not new_status:
+            for kw, s_val in status_keywords.items():
+                if re.search(rf"\b(?:as|to|is|set to|marked as)\s+{kw}\b", task_name_or_id, re.IGNORECASE) or re.search(rf"\b{kw}\b", task_name_or_id, re.IGNORECASE):
+                    new_status = s_val
+                    break
+
+        # Only extract new_title if explicit rename phrase and NOT just a status update
         if not new_title:
-            as_match = re.search(r"as\s+[\"']?([^\"']+)[\"']?", task_name_or_id, re.IGNORECASE) or re.search(r"to\s+[\"']?([^\"']+)[\"']?", task_name_or_id, re.IGNORECASE)
+            as_match = re.search(r"(?:rename\s+to|change\s+to|edit\s+to|as)\s+[\"']?([^\"']+)[\"']?", task_name_or_id, re.IGNORECASE)
             if as_match:
-                new_title = as_match.group(1).strip()
+                extracted_candidate = as_match.group(1).strip()
+                if extracted_candidate.lower() not in status_keywords:
+                    new_title = extracted_candidate
 
         final_new_title = (new_title or resolved_old_title).strip()
 
         try:
             async with httpx.AsyncClient(timeout=20.0) as client:
-                # 2. Fetch root page child blocks
+                # Fetch root page child blocks
                 resp = await client.get(f"https://api.notion.com/v1/blocks/{clean_page_id}/children?page_size=50", headers=self.headers)
                 root_blocks = resp.json().get("results", []) if resp.status_code == 200 else []
 
-                # A) Search inside child pages for matching to_do subtasks first (if subtask targeted)
+                # A) Search inside child pages for matching to_do subtasks first
                 todo_index = 0
                 for b in root_blocks:
                     if b.get("type") == "child_page":
@@ -1066,13 +1270,23 @@ class NotionPMTool:
                                         }
 
                 # B) Search for matching child page (task section)
+                child_page_idx = 0
                 for b in root_blocks:
                     if b.get("type") == "child_page":
+                        child_page_idx += 1
                         p_title = b.get("child_page", {}).get("title", "")
+                        clean_p_title = p_title.split("[Assignee:")[0].strip()
                         child_page_id = b.get("id").replace("-", "")
 
-                        if resolved_old_title.lower() in p_title.lower() or p_title.lower() in resolved_old_title.lower():
-                            display_title = final_new_title
+                        is_match = (
+                            (target_index and child_page_idx == target_index)
+                            or (resolved_old_title.lower() in clean_p_title.lower() or clean_p_title.lower() in resolved_old_title.lower())
+                            or (resolved_old_title.lower() in p_title.lower() or p_title.lower() in resolved_old_title.lower())
+                        )
+
+                        if is_match:
+                            title_to_set = new_title if new_title else clean_p_title
+                            display_title = title_to_set
                             if assignee:
                                 display_title += f" [Assignee: {assignee}]"
                             elif "[Assignee:" in p_title:
@@ -1136,7 +1350,7 @@ class NotionPMTool:
                                     chat_id=chat_id,
                                     message_id=message_id,
                                     action_type="UPDATE_TASK",
-                                    description=f"Updated task '{p_title}' to '{display_title}'" + (f" [{new_status}]" if new_status else ""),
+                                    description=f"Updated task '{clean_p_title}' to '{display_title}'" + (f" [{new_status}]" if new_status else ""),
                                     rollback_data={
                                         "target_type": "page",
                                         "page_id": child_page_id,
@@ -1149,10 +1363,10 @@ class NotionPMTool:
                                 status_msg = f" [Status: {new_status}]" if new_status else ""
                                 return {
                                     "success": True,
-                                    "old_title": p_title,
+                                    "old_title": clean_p_title,
                                     "new_title": display_title,
                                     "status": new_status,
-                                    "message": f"Task '*{p_title}*' updated to '*{display_title}*' in Notion{status_msg}."
+                                    "message": f"Task '*{clean_p_title}*' updated to '*{display_title}*' in Notion{status_msg}."
                                 }
 
                 # C) Search top-level to_do blocks on root page
@@ -1205,22 +1419,7 @@ class NotionPMTool:
                                     "message": f"Task '*{b_text}*' updated to '*{final_new_title}*' in Notion [{status_display}]."
                                 }
 
-                # D) Fallback: If not found, create/record the task in Notion
-                create_res = await self.create_group_tasks(
-                    chat_id=chat_id,
-                    tasks=[{"title": final_new_title, "assignee": assignee, "description": description or "", "status": new_status or "Not Started"}],
-                    message_id=message_id
-                )
-                if create_res.get("success"):
-                    return {
-                        "success": True,
-                        "old_title": resolved_old_title,
-                        "new_title": final_new_title,
-                        "status": new_status or "Not Started",
-                        "message": f"Task '*{final_new_title}*' recorded and updated in Notion."
-                    }
-
-                return {"success": False, "error": f"Could not find or update task '{resolved_old_title}'."}
+                return {"success": False, "error": f"Could not find task '{resolved_old_title}' in Notion."}
 
         except Exception as e:
             logger.exception(f"Error updating task: {e}")
@@ -1228,7 +1427,7 @@ class NotionPMTool:
 
     # Backward compatibility helpers
     async def create_task(self, title: str, description: str = "", priority: str = "Medium", status: str = "Not Started", due_date: Optional[str] = None, assignee: Optional[str] = None, chat_id: str = "") -> Dict[str, Any]:
-        return await self.create_group_tasks(chat_id or "default", [{"title": title, "description": description, "assignee": assignee}])
+        return await self.create_group_tasks(chat_id or "default", [{"title": title, "description": description, "assignee": assignee, "status": status}])
 
     async def query_tasks(self, status: Optional[str] = None, priority: Optional[str] = None, chat_id: str = "", assignee: Optional[str] = None) -> Dict[str, Any]:
         """Queries all active tasks and subtasks from the Notion workspace page."""
@@ -1253,28 +1452,67 @@ class NotionPMTool:
                             p_title = b.get("child_page", {}).get("title", "")
                             child_page_id = b.get("id").replace("-", "")
 
-                            # Fetch child page subtasks
+                            task_assignee = None
+                            clean_task_title = p_title
+                            if "[Assignee:" in p_title:
+                                task_assignee = p_title.split("[Assignee:")[1].rstrip("]").strip()
+                                clean_task_title = p_title.split("[Assignee:")[0].strip()
+
+                            # Fetch child page subtasks and callouts
                             sub_resp = await client.get(f"https://api.notion.com/v1/blocks/{child_page_id}/children?page_size=30", headers=self.headers)
                             sub_blocks = sub_resp.json().get("results", []) if sub_resp.status_code == 200 else []
                             subtasks = []
+                            page_status = None
+
                             for sb in sub_blocks:
-                                if sb.get("type") == "to_do":
+                                sb_type = sb.get("type")
+                                if sb_type == "callout":
+                                    callout_text = "".join(t.get("plain_text", "") for t in sb.get("callout", {}).get("rich_text", []))
+                                    if "status:" in callout_text.lower():
+                                        page_status = callout_text.split("Status:")[1].strip() if "Status:" in callout_text else callout_text.split("status:")[1].strip()
+                                        page_status = re.sub(r"[✅🔄🚨⏳]", "", page_status).strip()
+                                    if "assigned to:" in callout_text.lower() and not task_assignee:
+                                        task_assignee = callout_text.split("Assigned to:")[1].strip()
+                                elif sb_type == "to_do":
                                     todo_text = "".join(t.get("plain_text", "") for t in sb.get("to_do", {}).get("rich_text", []))
                                     is_done = sb.get("to_do", {}).get("checked", False)
-                                    subtasks.append({"task": todo_text, "done": is_done})
+                                    subtasks.append({"task": todo_text, "done": is_done, "status": "Done" if is_done else "Not Started"})
+
+                            if not page_status:
+                                if subtasks:
+                                    if all(st.get("done") for st in subtasks):
+                                        page_status = "Done"
+                                    elif any(st.get("done") for st in subtasks):
+                                        page_status = "In Progress"
+                                    else:
+                                        page_status = "Not Started"
+                                else:
+                                    page_status = "Not Started"
+
+                            if status and status.lower() not in page_status.lower():
+                                continue
 
                             all_tasks.append({
-                                "title": p_title,
+                                "title": clean_task_title,
+                                "full_title": p_title,
+                                "assignee": task_assignee or "Unassigned",
+                                "status": page_status,
                                 "page_id": child_page_id,
                                 "page_url": f"https://notion.so/{child_page_id}",
                                 "subtasks": subtasks
                             })
+
                         elif b_type == "to_do":
                             todo_text = "".join(t.get("plain_text", "") for t in b.get("to_do", {}).get("rich_text", []))
                             is_done = b.get("to_do", {}).get("checked", False)
+                            t_status = "Done" if is_done else "Not Started"
+                            if status and status.lower() not in t_status.lower():
+                                continue
                             all_tasks.append({
                                 "title": todo_text,
-                                "status": "Done" if is_done else "Not Started",
+                                "full_title": todo_text,
+                                "assignee": "Unassigned",
+                                "status": t_status,
                                 "subtasks": []
                             })
 
