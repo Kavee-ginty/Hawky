@@ -51,11 +51,11 @@ class FastPathClassifier:
                     re.IGNORECASE,
                 ),
             ),
-            # 3. File, Receipts & Media Attachment
+            # 3. File, Receipts & Media Attachment (Recording Purchases)
             (
                 IntentType.FILE_ATTACHMENT,
                 re.compile(
-                    r"\b(attach|upload file|upload image|link file|attach to task|link media|receipt|invoice|bought|purchased|pdf as tasks)\b",
+                    r"\b(attach|upload file|upload image|link file|attach to task|link media|log receipt|here is (the )?receipt|bought|purchased|pdf as tasks)\b",
                     re.IGNORECASE,
                 ),
             ),
@@ -67,11 +67,11 @@ class FastPathClassifier:
                     re.IGNORECASE,
                 ),
             ),
-            # 5. Workspace Search & Fetch
+            # 5. Workspace Search, Fetch & Query Receipts
             (
                 IntentType.WORKSPACE_SEARCH,
                 re.compile(
-                    r"\b(search (workspace|for|in|notion|docs)|find (doc|page|wiki|spec|notes?)|fetch (page|database|view|doc))\b",
+                    r"\b(search (workspace|for|in|notion|docs)|find (doc|page|wiki|spec|notes?)|fetch (page|database|view|doc)|show (me )?(the )?receipt|view receipt|find receipt|check receipt|what receipts?|receipt for)\b",
                     re.IGNORECASE,
                 ),
             ),

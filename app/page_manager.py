@@ -30,12 +30,13 @@ class GroupPageManager:
         """Sanitizes phone number or WhatsApp JID/LID for lookup."""
         if not jid_or_phone:
             return ""
-        cleaned = str(jid_or_phone).strip().replace("+", "").replace(" ", "").replace("-", "").replace("@", "")
-        for suffix in ("@c.us", "@s.whatsapp.net", "@lid", "@g.us"):
-            if cleaned.endswith(suffix):
+        cleaned = str(jid_or_phone).strip()
+        for suffix in ("@c.us", "@s.whatsapp.net", "@lid", "@g.us", "@broadcast"):
+            if suffix in cleaned:
                 cleaned = cleaned.replace(suffix, "")
         if ":" in cleaned:
             cleaned = cleaned.split(":")[0]
+        cleaned = cleaned.replace("+", "").replace(" ", "").replace("-", "").replace("@", "").strip()
         return cleaned
 
     async def get_or_create_group_page(self, chat_id: str, project_name: str = "Project Workspace") -> Tuple[str, str]:
@@ -112,16 +113,9 @@ class GroupPageManager:
         return "Untitled"
 
     async def _create_group_page(self, chat_id: str, project_name: str) -> Optional[str]:
-        """Creates a Notion Page representing the group workspace with an initial Member Roster callout."""
-        parent_id = settings.NOTION_ROOT_PAGE_ID or settings.NOTION_PARENT_PAGE_ID or settings.NOTION_DATABASE_ID
-
-        # Prepare parent object
-        parent_obj: Dict[str, Any] = {}
-        if parent_id:
-            parent_obj = {"page_id": parent_id.replace("-", "")}
-        else:
-            parent_obj = {"workspace": True}
-
+        """Creates a Notion Page representing the group workspace with an initial Member Roster callout.
+        Automatically detects whether the parent is a Page or Database.
+        """
         title_text = f"🎯 {project_name} [WA: {chat_id}]" if chat_id else f"🎯 {project_name}"
 
         initial_children = [
@@ -130,7 +124,7 @@ class GroupPageManager:
                 "type": "callout",
                 "callout": {
                     "rich_text": [
-                        {"type": "text", "text": {"content": "👥 Group Member Roster\n(No members registered yet. Tag @Hawky with member names to register.)"}}
+                        {"type": "text", "text": {"content": "Group Member Roster\n(No members registered yet. Tag @Hawky with member names to register.)"}}
                     ],
                     "icon": {"type": "emoji", "emoji": "👥"}
                 }
@@ -163,27 +157,84 @@ class GroupPageManager:
             }
         ]
 
-        payload = {
-            "parent": parent_obj,
-            "properties": {
-                "title": [{"type": "text", "text": {"content": title_text}}]
-            },
-            "children": initial_children,
-            "icon": {"type": "emoji", "emoji": "🦅"}
-        }
+        configured_parent = (
+            settings.NOTION_ROOT_PAGE_ID
+            or settings.NOTION_PARENT_PAGE_ID
+            or settings.NOTION_DATABASE_ID
+        )
 
-        try:
-            async with httpx.AsyncClient(timeout=20.0) as client:
-                resp = await client.post("https://api.notion.com/v1/pages", headers=self.headers, json=payload)
-                if resp.status_code in (200, 201):
-                    data = resp.json()
-                    page_id = data.get("id")
-                    logger.info(f"✅ Created Notion Group Workspace Page: '{title_text}' (ID: {page_id})")
-                    return page_id
-                else:
-                    logger.error(f"Failed to create group page [{resp.status_code}]: {resp.text}")
-        except Exception as e:
-            logger.exception(f"Error creating group page: {e}")
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            # 1. If configured parent is provided, try as Page first, then Database
+            if configured_parent:
+                clean_parent = configured_parent.strip().replace("-", "")
+
+                # Try as Page
+                page_payload = {
+                    "parent": {"page_id": clean_parent},
+                    "properties": {"title": [{"type": "text", "text": {"content": title_text}}]},
+                    "children": initial_children,
+                    "icon": {"type": "emoji", "emoji": "🦅"}
+                }
+                try:
+                    resp = await client.post("https://api.notion.com/v1/pages", headers=self.headers, json=page_payload)
+                    if resp.status_code in (200, 201):
+                        page_id = resp.json().get("id")
+                        logger.info(f"✅ Created Notion Group Page under page parent {clean_parent}: ID={page_id}")
+                        return page_id
+                except Exception as e:
+                    logger.debug(f"Create page under page parent failed: {e}")
+
+                # Try as Database
+                db_payload = {
+                    "parent": {"database_id": clean_parent},
+                    "properties": {"Name": {"title": [{"type": "text", "text": {"content": title_text}}]}},
+                    "children": initial_children,
+                    "icon": {"type": "emoji", "emoji": "🦅"}
+                }
+                try:
+                    resp = await client.post("https://api.notion.com/v1/pages", headers=self.headers, json=db_payload)
+                    if resp.status_code in (200, 201):
+                        page_id = resp.json().get("id")
+                        logger.info(f"✅ Created Notion Group Page under database parent {clean_parent}: ID={page_id}")
+                        return page_id
+                except Exception as e:
+                    logger.debug(f"Create page under database parent failed: {e}")
+
+            # 2. Fallback: Search workspace for any accessible page or database to use as parent
+            try:
+                search_resp = await client.post(
+                    "https://api.notion.com/v1/search",
+                    headers=self.headers,
+                    json={"page_size": 5}
+                )
+                if search_resp.status_code == 200:
+                    items = search_resp.json().get("results", [])
+                    for it in items:
+                        target_id = it.get("id", "").replace("-", "")
+                        obj_type = it.get("object", "page")
+                        if obj_type == "page":
+                            fallback_payload = {
+                                "parent": {"page_id": target_id},
+                                "properties": {"title": [{"type": "text", "text": {"content": title_text}}]},
+                                "children": initial_children,
+                                "icon": {"type": "emoji", "emoji": "🦅"}
+                            }
+                        else:
+                            fallback_payload = {
+                                "parent": {"database_id": target_id},
+                                "properties": {"Name": {"title": [{"type": "text", "text": {"content": title_text}}]}},
+                                "children": initial_children,
+                                "icon": {"type": "emoji", "emoji": "🦅"}
+                            }
+
+                        resp = await client.post("https://api.notion.com/v1/pages", headers=self.headers, json=fallback_payload)
+                        if resp.status_code in (200, 201):
+                            page_id = resp.json().get("id")
+                            logger.info(f"✅ Created Notion Group Page via workspace search parent {target_id}: ID={page_id}")
+                            return page_id
+            except Exception as e:
+                logger.error(f"Fallback search parent creation error: {e}")
+
         return None
 
     async def _fetch_roster_from_page(self, page_id: str) -> Tuple[Optional[str], Dict[str, Dict[str, str]]]:
@@ -212,7 +263,7 @@ class GroupPageManager:
                                         tag = match.group(1).strip()
                                         name = match.group(2).strip()
                                         role = match.group(3).strip() if match.group(3) else "Member"
-                                        clean_key = self._clean_id(tag)
+                                        clean_key = self._clean_id(tag).lower()
                                         members[clean_key] = {"tag": f"@{tag}", "name": name, "role": role}
                                 break
         except Exception as e:
@@ -236,16 +287,17 @@ class GroupPageManager:
             raw_tag = m.get("tag", "").strip()
             name = m.get("name", "").strip()
             role = m.get("role", "Member").strip()
-            clean_tag = self._clean_id(raw_tag)
+            clean_tag = self._clean_id(raw_tag) or self._clean_id(name)
             if clean_tag:
-                existing_members[clean_tag] = {
-                    "tag": f"@{raw_tag.lstrip('@')}",
-                    "name": name,
+                key = clean_tag.lower()
+                existing_members[key] = {
+                    "tag": f"@{raw_tag.lstrip('@')}" if raw_tag else f"@{name}",
+                    "name": name or raw_tag,
                     "role": role,
                 }
 
         # Format roster text
-        lines = ["👥 Group Member Roster:"]
+        lines = ["Group Member Roster:"]
         for _, mem in existing_members.items():
             lines.append(f"• {mem['tag']} : {mem['name']} | Role: {mem['role']}")
         roster_text = "\n".join(lines)
@@ -304,6 +356,10 @@ class GroupPageManager:
 
     async def set_member_role(self, chat_id: str, member_name_or_tag: str, role: str) -> Dict[str, Any]:
         """Updates a member's role (e.g. Project Leader) in the in-page roster."""
+        # Ensure page exists first
+        if chat_id not in self._cache:
+            await self.get_or_create_group_page(chat_id)
+
         clean_target = self._clean_id(member_name_or_tag).lower()
         cached_entry = self._cache.get(chat_id, {})
         members = cached_entry.get("members", {})
@@ -315,11 +371,10 @@ class GroupPageManager:
                 break
 
         if not matched_key:
-            # Add or update if not explicitly present
-            matched_key = clean_target or "unknown"
+            matched_key = clean_target or "member"
             members[matched_key] = {
-                "tag": f"@{member_name_or_tag}",
-                "name": member_name_or_tag,
+                "tag": f"@{member_name_or_tag.lstrip('@')}",
+                "name": member_name_or_tag.lstrip("@"),
                 "role": role
             }
         else:
@@ -330,7 +385,7 @@ class GroupPageManager:
 
     def resolve_sender_name(self, chat_id: str, author_jid: str, fallback_name: str = "Team Member") -> Tuple[str, str]:
         """Maps an incoming WhatsApp sender JID to their registered Name and Role."""
-        clean_author = self._clean_id(author_jid)
+        clean_author = self._clean_id(author_jid).lower()
         members = self._cache.get(chat_id, {}).get("members", {})
 
         if clean_author in members:

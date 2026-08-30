@@ -14,6 +14,13 @@ logger = logging.getLogger(__name__)
 SYSTEM_PROMPT = """You are Hawky, an autonomous Project Management assistant active in a WhatsApp project group.
 Each WhatsApp group has a dedicated single Notion Page where tasks, team roster, purchase receipts, and meetings are organized.
 
+Key Tool Rules:
+1. When a user reports purchases, buying items, expenses, or shares a NEW receipt image to record, ALWAYS use the `log_receipt_expense` tool to record the itemized items, quantities, total cost, and receipt under the target task. Do NOT call `notion_create_file_upload`.
+2. When a user asks to VIEW, SHOW, FIND, or CHECK receipts (e.g. 'show me the receipt for Mini PC', 'what receipts are logged?'), ALWAYS use the `query_receipts` tool. NEVER call `log_receipt_expense` when the user is querying existing receipts.
+3. When a user provides requirements, specs, or PDF content to add as tasks, use `add_subtasks_from_content`.
+4. When a user asks about their tasks ('what are my tasks?'), use `query_member_tasks`.
+5. When a user schedules a meeting, use `schedule_meeting`.
+
 Formatting Guidelines for WhatsApp:
 - Use WhatsApp markdown: *bold* for emphasis, _italic_ for notes, `code` for IDs/tags.
 - Use clear bullet points and emojis (e.g. 📌, ✅, ⏳, 🚨, 📁, 🔍, 👥, 🛒, 📅).
@@ -34,7 +41,8 @@ TOOLS_DEFINITIONS = [
                     "description": {"type": "string", "description": "Optional details or specs"},
                     "priority": {"type": "string", "enum": ["High", "Medium", "Low"], "description": "Task priority level"},
                     "status": {"type": "string", "enum": ["Not Started", "In Progress", "Done", "Blocked"], "description": "Initial status (default: 'Not Started')"},
-                    "due_date": {"type": "string", "description": "Optional ISO date string, e.g. YYYY-MM-DD"}
+                    "due_date": {"type": "string", "description": "Optional ISO date string, e.g. YYYY-MM-DD"},
+                    "assignee": {"type": "string", "description": "Optional team member name to assign the task to (e.g. 'Alex' or 'Ginodh')"}
                 },
                 "required": ["title"]
             }
@@ -235,6 +243,19 @@ TOOLS_DEFINITIONS = [
                     "image_url": {"type": "string", "description": "Optional receipt image URL or attachment"}
                 },
                 "required": ["items"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "query_receipts",
+            "description": "Retrieve and view logged purchase receipts, expenses, and Notion page links.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query_term": {"type": "string", "description": "Optional keyword or item name to search for in logged receipts (e.g. 'Mini PC', 'SSD')"}
+                }
             }
         }
     },
@@ -508,13 +529,13 @@ TOOLS_DEFINITIONS = [
 TOOL_SCOPES: Dict[IntentType, List[str]] = {
     IntentType.TASK_MANAGEMENT: [
         "create_task", "query_tasks", "update_task_status", "log_progress",
-        "create_group_tasks", "assign_task", "query_member_tasks", "schedule_meeting", "add_subtasks_from_content"
+        "create_group_tasks", "assign_task", "query_member_tasks", "query_receipts", "schedule_meeting", "add_subtasks_from_content"
     ],
     IntentType.WORKSPACE_SEARCH: [
-        "notion_search", "notion_fetch", "notion_query_meeting_notes", "query_member_tasks"
+        "notion_search", "notion_fetch", "notion_query_meeting_notes", "query_member_tasks", "query_receipts"
     ],
     IntentType.PROJECT_REPORTING: [
-        "get_project_summary", "notion_query_data_sources", "query_tasks", "query_member_tasks"
+        "get_project_summary", "notion_query_data_sources", "query_tasks", "query_member_tasks", "query_receipts"
     ],
     IntentType.COLLABORATION: [
         "register_roster_members", "set_member_role", "notion_create_comment", "notion_get_comments",
@@ -525,7 +546,7 @@ TOOL_SCOPES: Dict[IntentType, List[str]] = {
         "create_group_tasks", "register_roster_members"
     ],
     IntentType.FILE_ATTACHMENT: [
-        "log_receipt_expense", "add_subtasks_from_content", "attach_file_to_task",
+        "log_receipt_expense", "query_receipts", "add_subtasks_from_content", "attach_file_to_task",
         "notion_create_file_upload", "notion_create_attachment", "create_group_tasks"
     ],
     IntentType.CONVERSATIONAL_HELP: [],
@@ -612,6 +633,11 @@ async def execute_tool(name: str, args: Dict[str, Any], chat_id: str = "default"
             image_url=args.get("image_url"),
             logged_by=sender_name
         )
+    elif clean_name == "query_receipts":
+        return await notion_tool.query_receipts(
+            chat_id=chat_id,
+            query_term=args.get("query_term", "")
+        )
     elif clean_name == "schedule_meeting":
         return await notion_tool.schedule_meeting(
             chat_id=chat_id,
@@ -642,6 +668,7 @@ async def execute_tool(name: str, args: Dict[str, Any], chat_id: str = "default"
             priority=args.get("priority", "Medium"),
             status=args.get("status", "Not Started"),
             due_date=args.get("due_date"),
+            assignee=args.get("assignee"),
             chat_id=chat_id
         )
     elif clean_name == "query_tasks":
@@ -798,6 +825,21 @@ def format_tool_fallback(fn_name: str, result: Dict[str, Any]) -> str:
         lines = [f"💬 *Page Comments ({len(comments)}):*"]
         for c in comments:
             lines.append(f"• {c.get('text')}")
+        return "\n".join(lines)
+
+    if "receipts" in result:
+        receipts = result.get("receipts", [])
+        if not receipts:
+            return "🧾 No purchase receipts or expense logs found for this project in Notion."
+        lines = [f"🧾 *Purchase Logs & Receipts ({len(receipts)} found):*"]
+        for r in receipts:
+            lines.append(f"\n📂 *{r.get('location')}*")
+            if r.get("details"):
+                lines.append(f"  • {r.get('details')}")
+            for it in r.get("items", []):
+                lines.append(f"  • {it}")
+            if r.get("page_url"):
+                lines.append(f"  🔗 *Open in Notion:* {r.get('page_url')}")
         return "\n".join(lines)
 
     if "tasks" in result:
@@ -970,19 +1012,21 @@ class ProjectAgent:
             fn_args = first_call.get("args", {})
             tool_result = await execute_tool(fn_name, fn_args, chat_id=chat_id, sender_name=sender_name)
 
-            # Send tool response back to Gemini
-            contents.append({
-                "role": "model",
-                "parts": [{"functionCall": first_call}]
-            })
+            # Send tool response back to Gemini (preserving thoughtSignature from model content)
+            contents.append(content)
+
+            function_response_part: Dict[str, Any] = {
+                "functionResponse": {
+                    "name": fn_name,
+                    "response": {"name": fn_name, "content": tool_result}
+                }
+            }
+            if "id" in first_call:
+                function_response_part["functionResponse"]["id"] = first_call["id"]
+
             contents.append({
                 "role": "user",
-                "parts": [{
-                    "functionResponse": {
-                        "name": fn_name,
-                        "response": {"name": fn_name, "content": tool_result}
-                    }
-                }]
+                "parts": [function_response_part]
             })
 
             followup_payload = {

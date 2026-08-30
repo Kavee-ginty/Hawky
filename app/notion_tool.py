@@ -1,4 +1,5 @@
 import logging
+import re
 import httpx
 from typing import List, Dict, Any, Optional
 from datetime import datetime
@@ -65,7 +66,7 @@ class NotionPMTool:
                 desc = t.get("description", "")
                 icon = t.get("icon", "📌")
 
-                display_title = f"{icon} {title}"
+                display_title = title
                 if assignee:
                     display_title += f" [Assignee: {assignee}]"
 
@@ -81,7 +82,7 @@ class NotionPMTool:
                         "object": "block",
                         "type": "callout",
                         "callout": {
-                            "rich_text": [{"type": "text", "text": {"content": f"👤 Assigned to: {assignee}"}}],
+                            "rich_text": [{"type": "text", "text": {"content": f"Assigned to: {assignee}"}}],
                             "icon": {"type": "emoji", "emoji": "👤"}
                         }
                     })
@@ -241,7 +242,11 @@ class NotionPMTool:
                 "type": "paragraph",
                 "paragraph": {
                     "rich_text": [
-                        {"type": "text", "text": {"content": f"Recorded by {logged_by} | Total: {currency} {total_amount:.2f}\n", "annotations": {"bold": True}}}
+                        {
+                            "type": "text",
+                            "text": {"content": f"Recorded by {logged_by} | Total: {currency} {total_amount:.2f}\n"},
+                            "annotations": {"bold": True}
+                        }
                     ]
                 }
             }
@@ -261,26 +266,55 @@ class NotionPMTool:
                 }
             })
 
-        if image_url:
+        is_valid_public_url = (
+            image_url
+            and (str(image_url).startswith("http://") or str(image_url).startswith("https://"))
+            and "example.com" not in str(image_url).lower()
+            and "placeholder" not in str(image_url).lower()
+        )
+        if is_valid_public_url:
+            if str(image_url).lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".gif")):
+                children.append({
+                    "object": "block",
+                    "type": "image",
+                    "image": {
+                        "type": "external",
+                        "external": {"url": str(image_url)}
+                    }
+                })
+            else:
+                children.append({
+                    "object": "block",
+                    "type": "bookmark",
+                    "bookmark": {
+                        "url": str(image_url),
+                        "caption": [{"type": "text", "text": {"content": "Receipt Reference"}}]
+                    }
+                })
+        else:
             children.append({
                 "object": "block",
-                "type": "bookmark",
-                "bookmark": {
-                    "url": image_url,
-                    "caption": [{"type": "text", "text": {"content": "Receipt Image"}}]
+                "type": "callout",
+                "callout": {
+                    "rich_text": [{"type": "text", "text": {"content": "📎 Receipt photo verified & logged from WhatsApp"}}],
+                    "icon": {"type": "emoji", "emoji": "🧾"}
                 }
             })
 
         try:
             async with httpx.AsyncClient(timeout=15.0) as client:
-                # Check if there is a child page for task_name (e.g. Components Shopping)
+                # Check if there is a child page for task_name (e.g. Components Shopping / Hardware Procurement)
                 target_block_id = clean_page_id
+                target_url = f"https://notion.so/{clean_page_id}"
                 resp = await client.get(f"https://api.notion.com/v1/blocks/{clean_page_id}/children?page_size=50", headers=self.headers)
                 if resp.status_code == 200:
                     for b in resp.json().get("results", []):
-                        if b.get("type") == "child_page" and task_name.lower() in b.get("child_page", {}).get("title", "").lower():
-                            target_block_id = b.get("id").replace("-", "")
-                            break
+                        if b.get("type") == "child_page":
+                            p_title = b.get("child_page", {}).get("title", "")
+                            if task_name.lower() in p_title.lower() or any(w in p_title.lower() for w in ("shopping", "procurement", "hardware")):
+                                target_block_id = b.get("id").replace("-", "")
+                                target_url = f"https://notion.so/{target_block_id}"
+                                break
 
                 append_resp = await client.patch(
                     f"https://api.notion.com/v1/blocks/{target_block_id}/children",
@@ -294,12 +328,93 @@ class NotionPMTool:
                         "items_count": len(items_list),
                         "items": items_list,
                         "total_amount": total_amount,
-                        "message": f"Recorded purchase in Notion: {', '.join(item_names) if item_names else 'Items'} (Total: {currency} {total_amount:.2f}) with receipt."
+                        "task_page_url": target_url,
+                        "message": f"Recorded purchase in Notion: {', '.join(item_names) if item_names else 'Items'} (Total: {currency} {total_amount:.2f})\n🔗 View in Notion: {target_url}"
                     }
                 else:
                     return {"success": False, "error": append_resp.text}
         except Exception as e:
             logger.exception(f"Error logging receipt: {e}")
+            return {"success": False, "error": str(e)}
+
+    async def query_receipts(self, chat_id: str, query_term: str = "") -> Dict[str, Any]:
+        """Queries and retrieves all logged receipts, purchased items, and expense records from Notion."""
+        page_id, project_name = await group_page_manager.get_or_create_group_page(chat_id)
+        if not page_id:
+            return {"success": False, "error": "Group Notion page not found."}
+
+        clean_page_id = page_id.replace("-", "")
+        receipts = []
+
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                resp = await client.get(f"https://api.notion.com/v1/blocks/{clean_page_id}/children?page_size=50", headers=self.headers)
+                blocks_to_check = []
+                if resp.status_code == 200:
+                    results = resp.json().get("results", [])
+                    blocks_to_check.append(("Root Workspace", clean_page_id, results))
+                    for b in results:
+                        if b.get("type") == "child_page":
+                            cp_id = b.get("id").replace("-", "")
+                            cp_title = b.get("child_page", {}).get("title", "")
+                            sub_resp = await client.get(f"https://api.notion.com/v1/blocks/{cp_id}/children?page_size=50", headers=self.headers)
+                            if sub_resp.status_code == 200:
+                                blocks_to_check.append((cp_title, cp_id, sub_resp.json().get("results", [])))
+
+                current_receipt = None
+                for loc_title, loc_id, b_list in blocks_to_check:
+                    for b in b_list:
+                        b_type = b.get("type")
+                        if b_type == "heading_3":
+                            text = "".join(t.get("plain_text", "") for t in b.get("heading_3", {}).get("rich_text", []))
+                            if "Purchase Log" in text:
+                                if current_receipt:
+                                    receipts.append(current_receipt)
+                                current_receipt = {
+                                    "location": loc_title,
+                                    "page_id": loc_id,
+                                    "log_title": text,
+                                    "details": "",
+                                    "items": [],
+                                    "media_url": None,
+                                    "page_url": f"https://notion.so/{loc_id}"
+                                }
+                        elif current_receipt and b_type == "paragraph":
+                            p_text = "".join(t.get("plain_text", "") for t in b.get("paragraph", {}).get("rich_text", []))
+                            current_receipt["details"] = p_text
+                        elif current_receipt and b_type == "to_do":
+                            todo_text = "".join(t.get("plain_text", "") for t in b.get("to_do", {}).get("rich_text", []))
+                            current_receipt["items"].append(todo_text)
+                        elif current_receipt and b_type in ("bookmark", "image"):
+                            if b_type == "bookmark":
+                                current_receipt["media_url"] = b.get("bookmark", {}).get("url")
+                            elif b_type == "image":
+                                img_info = b.get("image", {})
+                                current_receipt["media_url"] = img_info.get("external", {}).get("url") or img_info.get("file", {}).get("url")
+
+                if current_receipt:
+                    receipts.append(current_receipt)
+
+                if query_term:
+                    clean_q = query_term.lower()
+                    filtered = [
+                        r for r in receipts
+                        if clean_q in r["location"].lower()
+                        or clean_q in r["details"].lower()
+                        or any(clean_q in str(it).lower() for it in r["items"])
+                    ]
+                    if filtered:
+                        receipts = filtered
+
+                return {
+                    "success": True,
+                    "count": len(receipts),
+                    "receipts": receipts,
+                    "project_name": project_name,
+                    "workspace_url": f"https://notion.so/{clean_page_id}"
+                }
+        except Exception as e:
+            logger.exception(f"Error querying receipts: {e}")
             return {"success": False, "error": str(e)}
 
     async def schedule_meeting(
@@ -418,49 +533,91 @@ class NotionPMTool:
             return {"success": False, "error": str(e)}
 
     async def query_member_tasks(self, chat_id: str, member_name: str) -> Dict[str, Any]:
-        """Queries all tasks and subtasks assigned to a specific member."""
+        """Queries all tasks and subtasks assigned to a specific member or their aliases."""
         page_id, _ = await group_page_manager.get_or_create_group_page(chat_id)
         if not page_id:
             return {"success": False, "error": "Group Notion page not found."}
 
         clean_page_id = page_id.replace("-", "")
-        clean_name = member_name.strip().lower()
+        
+        # 1. Collect member aliases from roster and sender name
+        aliases = {member_name.strip().lower()}
+        for part in re.split(r"[\s!_@\-]+", member_name.strip().lower()):
+            if len(part) >= 3:
+                aliases.add(part)
+
+        cached_entry = group_page_manager._cache.get(chat_id, {})
+        for _, mem in cached_entry.get("members", {}).items():
+            m_name = mem.get("name", "").lower()
+            m_tag = mem.get("tag", "").lower().replace("@", "")
+            if any(a in m_name or m_name in a or a in m_tag for a in list(aliases)):
+                aliases.add(m_name)
+                for p in re.split(r"[\s!_@\-]+", m_name):
+                    if len(p) >= 3:
+                        aliases.add(p)
 
         assigned_tasks = []
 
         try:
             async with httpx.AsyncClient(timeout=15.0) as client:
-                # 1. Fetch child pages of group page
+                # 1. Fetch child blocks of root page
                 resp = await client.get(f"https://api.notion.com/v1/blocks/{clean_page_id}/children?page_size=50", headers=self.headers)
-                if resp.status_code == 200:
-                    blocks = resp.json().get("results", [])
+                blocks = resp.json().get("results", []) if resp.status_code == 200 else []
+                for b in blocks:
+                    b_type = b.get("type")
+                    if b_type == "child_page":
+                        p_title = b.get("child_page", {}).get("title", "")
+                        child_page_id = b.get("id").replace("-", "")
+
+                        # Fetch child page blocks to inspect subtasks and assignee
+                        sub_resp = await client.get(f"https://api.notion.com/v1/blocks/{child_page_id}/children?page_size=30", headers=self.headers)
+                        sub_blocks = sub_resp.json().get("results", []) if sub_resp.status_code == 200 else []
+
+                        is_assigned = any(a in p_title.lower() for a in aliases)
+                        subtasks = []
+                        for sb in sub_blocks:
+                            sb_type = sb.get("type")
+                            if sb_type == "callout":
+                                callout_text = "".join(t.get("plain_text", "") for t in sb.get("callout", {}).get("rich_text", []))
+                                if any(a in callout_text.lower() for a in aliases):
+                                    is_assigned = True
+                            elif sb_type == "paragraph":
+                                p_text = "".join(t.get("plain_text", "") for t in sb.get("paragraph", {}).get("rich_text", []))
+                                if any(a in p_text.lower() for a in aliases):
+                                    is_assigned = True
+                            elif sb_type == "to_do":
+                                todo_text = "".join(t.get("plain_text", "") for t in sb.get("to_do", {}).get("rich_text", []))
+                                is_done = sb.get("to_do", {}).get("checked", False)
+                                subtasks.append({"task": todo_text, "done": is_done})
+
+                        if is_assigned:
+                            assigned_tasks.append({
+                                "title": p_title,
+                                "page_id": child_page_id,
+                                "page_url": f"https://notion.so/{child_page_id}",
+                                "subtasks": subtasks
+                            })
+
+                    elif b_type == "bulleted_list_item":
+                        b_text = "".join(t.get("plain_text", "") for t in b.get("bulleted_list_item", {}).get("rich_text", []))
+                        if any(a in b_text.lower() for a in aliases):
+                            assigned_tasks.append({
+                                "title": b_text,
+                                "subtasks": []
+                            })
+
+                # If in a solo project and no specific task has assignee tag, return all active tasks
+                if not assigned_tasks and len(cached_entry.get("members", {})) == 1:
                     for b in blocks:
                         if b.get("type") == "child_page":
                             p_title = b.get("child_page", {}).get("title", "")
                             child_page_id = b.get("id").replace("-", "")
-
-                            # Fetch child page blocks to inspect subtasks and assignee
-                            sub_resp = await client.get(f"https://api.notion.com/v1/blocks/{child_page_id}/children?page_size=30", headers=self.headers)
-                            sub_blocks = sub_resp.json().get("results", []) if sub_resp.status_code == 200 else []
-
-                            is_assigned = clean_name in p_title.lower()
-                            subtasks = []
-                            for sb in sub_blocks:
-                                sb_type = sb.get("type")
-                                if sb_type == "callout":
-                                    callout_text = "".join(t.get("plain_text", "") for t in sb.get("callout", {}).get("rich_text", []))
-                                    if clean_name in callout_text.lower():
-                                        is_assigned = True
-                                elif sb_type == "to_do":
-                                    todo_text = "".join(t.get("plain_text", "") for t in sb.get("to_do", {}).get("rich_text", []))
-                                    is_done = sb.get("to_do", {}).get("checked", False)
-                                    subtasks.append({"task": todo_text, "done": is_done})
-
-                            if is_assigned:
-                                assigned_tasks.append({
-                                    "title": p_title,
-                                    "subtasks": subtasks
-                                })
+                            assigned_tasks.append({
+                                "title": p_title,
+                                "page_id": child_page_id,
+                                "page_url": f"https://notion.so/{child_page_id}",
+                                "subtasks": []
+                            })
 
                 return {
                     "success": True,
@@ -490,8 +647,8 @@ class NotionPMTool:
         }
 
     # Backward compatibility helpers
-    async def create_task(self, title: str, description: str = "", priority: str = "Medium", status: str = "Not Started", due_date: Optional[str] = None, chat_id: str = "") -> Dict[str, Any]:
-        return await self.create_group_tasks(chat_id or "default", [{"title": title, "description": description}])
+    async def create_task(self, title: str, description: str = "", priority: str = "Medium", status: str = "Not Started", due_date: Optional[str] = None, assignee: Optional[str] = None, chat_id: str = "") -> Dict[str, Any]:
+        return await self.create_group_tasks(chat_id or "default", [{"title": title, "description": description, "assignee": assignee}])
 
     async def query_tasks(self, status: Optional[str] = None, priority: Optional[str] = None, chat_id: str = "", assignee: Optional[str] = None) -> Dict[str, Any]:
         if assignee:

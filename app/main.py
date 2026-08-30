@@ -60,8 +60,13 @@ async def process_whatsapp_message(payload: dict):
         author_jid = data.get("author") or data.get("participant") or data.get("from") or ""
         raw_notify_name = data.get("_data", {}).get("notifyName") or data.get("notifyName") or "Team Member"
         body = data.get("body") or data.get("text") or data.get("caption") or ""
-        has_media = data.get("hasMedia", False)
-        media_url = data.get("mediaUrl") or data.get("_data", {}).get("mediaUrl")
+        has_media = bool(data.get("hasMedia", False) or data.get("media") or data.get("mediaUrl"))
+        media_url = (
+            data.get("mediaUrl")
+            or data.get("_data", {}).get("mediaUrl")
+            or (data.get("media") if isinstance(data.get("media"), str) else (data.get("media", {}) or {}).get("url"))
+            or (data.get("file", {}) or {}).get("url")
+        )
         from_me = data.get("fromMe", False)
 
         # 1. Author Name & Role Resolution via in-memory Roster
@@ -137,8 +142,9 @@ async def process_whatsapp_message(payload: dict):
         logger.info(f"✅ Successfully replied to {chat_id} (Intent: {intent_res.intent.value})")
 
     except Exception as e:
-        logger.exception(f"Unhandled error in message processing: {e}")
-        log_entry["action"] = f"Error: {str(e)}"
+        err_msg = str(e) or type(e).__name__
+        logger.exception(f"Unhandled error in message processing: {err_msg}")
+        log_entry["action"] = f"Error: {err_msg}"
         RECENT_LOGS.appendleft(log_entry)
         try:
             if chat_id:
