@@ -98,7 +98,7 @@ class FastPathClassifier:
             (
                 IntentType.TASK_MANAGEMENT,
                 re.compile(
-                    r"\b(create task|add task|new task|log task|todo:?|query task|list tasks?|active tasks?|tasks? (in progress|done|blocked|not started)|mark (done|in progress|blocked)|update status|log progress|note on task|create following tasks|assign \w+|what are my tasks|my tasks|schedule (a )?(team )?meeting|set reminder|remind)\b",
+                    r"\b(create task|add task|new task|log task|todo:?|query task|list tasks?|active tasks?|tasks? (in progress|done|blocked|not started)|mark (done|in progress|blocked)|update status|log progress|note on task|create following tasks|assign \w+|what are my tasks|my tasks|schedule (a )?(team )?meeting|set reminder|remind|change (the )?task|edit (the )?task|update (the )?task|rename (the )?task|modify (the )?task|delete (the )?task|remove (the )?task|replace (the )?task)\b",
                     re.IGNORECASE,
                 ),
             ),
@@ -128,7 +128,7 @@ class FastPathClassifier:
             ),
         ]
 
-    def classify(self, prompt: str, has_media: bool = False) -> Optional[IntentResult]:
+    def classify(self, prompt: str, has_media: bool = False, quoted_body: str = "") -> Optional[IntentResult]:
         clean_text = prompt.strip()
 
         # If user attached media and prompt is short/empty or asks to attach
@@ -140,14 +140,20 @@ class FastPathClassifier:
                 extracted_entities={"has_media": True},
             )
 
+        # Check against clean_text first, then combined with quoted_body if available
+        texts_to_check = [clean_text]
+        if quoted_body:
+            texts_to_check.append(f"{clean_text} {quoted_body}")
+
         for intent, pattern in self.patterns:
-            if pattern.search(clean_text):
-                return IntentResult(
-                    intent=intent,
-                    confidence=0.98,
-                    tier="fast_path",
-                    extracted_entities={"matched_pattern": pattern.pattern},
-                )
+            for text in texts_to_check:
+                if pattern.search(text):
+                    return IntentResult(
+                        intent=intent,
+                        confidence=0.98,
+                        tier="fast_path",
+                        extracted_entities={"matched_pattern": pattern.pattern},
+                    )
 
         return None
 
@@ -158,7 +164,7 @@ class LLMIntentClassifier:
     SYSTEM_PROMPT = """You are an intent classifier for Hawky, a WhatsApp Project Management agent connected to Notion.
 Classify the user instruction into EXACTLY ONE of the following intent categories:
 
-1. TASK_MANAGEMENT: Creating tasks, updating task statuses, querying task lists, logging task progress.
+1. TASK_MANAGEMENT: Creating tasks, editing/updating task titles/descriptions, changing task status, querying task lists, logging task progress.
 2. WORKSPACE_SEARCH: Searching workspace docs, reading wikis, fetching Notion pages or databases.
 3. PROJECT_REPORTING: Standup summaries, overall project progress metrics, blocker analysis.
 4. COLLABORATION: Adding comments to pages, reading comments, looking up workspace team members/users.
@@ -286,17 +292,21 @@ class IntentClassifier:
         prompt: str,
         context_history: str = "",
         has_media: bool = False,
+        quoted_body: str = "",
     ) -> IntentResult:
         """Classifies incoming prompt using sub-millisecond FastPath first, then fast LLM."""
         # 1. Tier 1: Fast-Path Regex Check
-        fast_result = self.fast_path.classify(prompt, has_media=has_media)
+        fast_result = self.fast_path.classify(prompt, has_media=has_media, quoted_body=quoted_body)
         if fast_result is not None:
             logger.info(f"⚡ Fast-Path Intent Detected: {fast_result.intent.value} (conf: {fast_result.confidence})")
             return fast_result
 
         # 2. Tier 2: Lightweight LLM Intent Classifier
         logger.info(f"🤖 Invoking Tier-2 LLM Intent Classifier for prompt: '{prompt}'")
-        llm_result = await self.llm_classifier.classify(prompt, context_history)
+        effective_context = context_history
+        if quoted_body:
+            effective_context = f"[REPLYING TO QUOTED MESSAGE]:\n{quoted_body}\n\n{effective_context}".strip()
+        llm_result = await self.llm_classifier.classify(prompt, effective_context)
         logger.info(f"🎯 LLM Intent Classified: {llm_result.intent.value} (conf: {llm_result.confidence})")
         return llm_result
 

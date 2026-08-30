@@ -1,4 +1,5 @@
 import json
+import asyncio
 import logging
 from typing import List, Dict, Any, Optional, Tuple
 import httpx
@@ -18,12 +19,14 @@ Key Tool Rules:
 1. When a user reports purchases, buying items, expenses, or shares a NEW receipt image to record, ALWAYS use the `log_receipt_expense` tool to record the itemized items, quantities, total cost, and receipt under the target task. Do NOT call `notion_create_file_upload`.
 2. When a user asks to VIEW, SHOW, FIND, or CHECK receipts (e.g. 'show me the receipt for Mini PC', 'what receipts are logged?'), ALWAYS use the `query_receipts` tool. NEVER call `log_receipt_expense` when the user is querying existing receipts.
 3. When a user provides requirements, specs, or PDF content to add as tasks, use `add_subtasks_from_content`.
-4. When a user asks about their tasks ('what are my tasks?'), use `query_member_tasks`.
-5. When a user schedules a meeting, use `schedule_meeting`.
+4. When a user asks about their tasks or task statuses (e.g. 'what are my tasks?', 'Status of them?'), use `query_member_tasks` or `query_tasks` to read real-time statuses from Notion.
+5. When a user updates, marks done/in-progress/blocked, or changes task status (e.g. 'mark task 1 as done', 'Dimanya finished task 2', 'update status'), ALWAYS use `update_task` or `update_task_status` to persist the status update in Notion.
+6. When a user schedules a meeting, use `schedule_meeting`.
 
 Formatting Guidelines for WhatsApp:
 - Use WhatsApp markdown: *bold* for emphasis, _italic_ for notes, `code` for IDs/tags.
 - Use clear bullet points and emojis (e.g. 📌, ✅, ⏳, 🚨, 📁, 🔍, 👥, 🛒, 📅).
+- Always show status indicators clearly: *Done ✅*, *In Progress 🔄*, *Not Started ⏳*, *Blocked 🚨*.
 - Be concise, direct, and action-oriented. No unnecessary filler.
 """
 
@@ -60,6 +63,25 @@ TOOLS_DEFINITIONS = [
                     "priority": {"type": "string", "description": "Filter by priority: 'High', 'Medium', 'Low'"},
                     "assignee": {"type": "string", "description": "Filter by assigned team member"}
                 }
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "update_task",
+            "description": "Update, edit, or rename an existing task or subtask's title, description, status, or assignee in Notion. Use this when the user asks to change, edit, rename, or update a task/subtask (e.g. 'Change task 3 as Drink 2 litres of water').",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "task_name_or_id": {"type": "string", "description": "The current title, keyword, or task number of the task/subtask to update (e.g. 'Drink 5 litres of water' or 'task 3')"},
+                    "new_title": {"type": "string", "description": "The new title or text for the task (e.g. 'Drink 2 litres of water')"},
+                    "new_status": {"type": "string", "enum": ["Not Started", "In Progress", "Done", "Blocked"], "description": "Optional new status"},
+                    "assignee": {"type": "string", "description": "Optional team member to assign the task to"},
+                    "description": {"type": "string", "description": "Optional updated details or specs"},
+                    "quoted_context": {"type": "string", "description": "Optional text of the quoted message containing the task list"}
+                },
+                "required": ["task_name_or_id"]
             }
         }
     },
@@ -561,7 +583,7 @@ TOOL_SCOPES: Dict[IntentType, List[str]] = {
         "get_action_history", "undo_changes"
     ],
     IntentType.TASK_MANAGEMENT: [
-        "create_task", "query_tasks", "update_task_status", "log_progress",
+        "create_task", "query_tasks", "update_task", "update_task_status", "log_progress",
         "create_group_tasks", "assign_task", "query_member_tasks", "query_receipts", "schedule_meeting", "add_subtasks_from_content",
         "undo_changes", "get_action_history"
     ],
@@ -730,11 +752,23 @@ async def execute_tool(
             assignee=args.get("assignee"),
             chat_id=chat_id
         )
+    elif clean_name == "update_task":
+        return await notion_tool.update_task(
+            task_name_or_id=args.get("task_name_or_id", ""),
+            new_title=args.get("new_title"),
+            new_status=args.get("new_status"),
+            assignee=args.get("assignee"),
+            description=args.get("description"),
+            quoted_context=args.get("quoted_context", ""),
+            chat_id=chat_id,
+            message_id=message_id
+        )
     elif clean_name == "update_task_status":
         return await notion_tool.update_task_status(
             task_name_or_id=args.get("task_name_or_id", ""),
             new_status=args.get("new_status", "Done"),
-            chat_id=chat_id
+            chat_id=chat_id,
+            message_id=message_id
         )
     elif clean_name == "log_progress":
         return await notion_tool.log_progress(
@@ -912,17 +946,22 @@ def format_tool_fallback(fn_name: str, result: Dict[str, Any]) -> str:
 
     if "tasks" in result:
         tasks = result.get("tasks", [])
-        member = result.get("member", "Team Member")
+        member = result.get("member")
+        project_name = result.get("project_name", "Workspace")
         if not tasks:
-            return f"📌 *{member}*, you currently have no assigned tasks in Notion."
-        lines = [f"📋 *Tasks assigned to {member}:*"]
+            return f"📌 *{member}*, you currently have no assigned tasks in Notion." if member else f"📌 No active tasks found in '{project_name}'."
+        header = f"📋 *Tasks assigned to {member}:*" if member else f"📋 *Tasks in '{project_name}' ({len(tasks)} found):*"
+        lines = [header]
         for t in tasks:
-            lines.append(f"\n📌 *{t.get('title')}*")
+            status_tag = f" — *{t.get('status')}*" if t.get("status") else ""
+            lines.append(f"\n📌 *{t.get('title')}*{status_tag}")
             subtasks = t.get("subtasks", [])
             for st in subtasks:
-                box = "☑️" if (isinstance(st, dict) and st.get("done")) else "◻️"
+                is_done = isinstance(st, dict) and st.get("done")
+                box = "✅" if is_done else "⏳"
                 text = st.get("task") if isinstance(st, dict) else str(st)
-                lines.append(f"  {box} {text}")
+                st_state = " — *Done*" if is_done else " — _Not Started_"
+                lines.append(f"  {box} {text}{st_state}")
         return "\n".join(lines)
 
     if "summary" in result:
@@ -981,10 +1020,12 @@ class ProjectAgent:
 
         # 2. Intent Classification
         if intent_result is None:
+            quoted_text = (quoted_info or {}).get("quoted_body", "")
             intent_result = await intent_classifier.classify(
                 prompt=user_prompt,
                 context_history=context_history,
                 has_media=bool(attached_media_url),
+                quoted_body=quoted_text,
             )
 
         # 3. Fast-Path Handlers for Help, Undo, Confirm, and Cancel
@@ -1029,6 +1070,10 @@ class ProjectAgent:
         ]
 
         user_full_message = ""
+        if quoted_info and quoted_info.get("quoted_body"):
+            q_author = quoted_info.get("quoted_author") or "Team Member"
+            user_full_message += f"[REPLYING TO QUOTED MESSAGE from {q_author}]:\n\"{quoted_info['quoted_body']}\"\n\n"
+
         if context_history:
             user_full_message += f"--- RECENT GROUP CHAT CONTEXT ---\n{context_history}\n--- END CHAT CONTEXT ---\n\n"
 
@@ -1041,13 +1086,13 @@ class ProjectAgent:
         messages.append({"role": "user", "content": user_full_message})
 
         if settings.LLM_PROVIDER.lower() == "openai" or (not settings.GEMINI_API_KEY and settings.OPENAI_API_KEY):
-            reply = await self._run_openai(messages, tools=scoped_tools, chat_id=chat_id, sender_name=sender_name, message_id=message_id, author_jid=author_jid)
+            reply = await self._run_openai(messages, tools=scoped_tools, chat_id=chat_id, sender_name=sender_name, message_id=message_id, author_jid=author_jid, quoted_info=quoted_info)
         else:
-            reply = await self._run_gemini(messages, tools=scoped_tools, chat_id=chat_id, sender_name=sender_name, message_id=message_id, author_jid=author_jid)
+            reply = await self._run_gemini(messages, tools=scoped_tools, chat_id=chat_id, sender_name=sender_name, message_id=message_id, author_jid=author_jid, quoted_info=quoted_info)
 
         return reply, intent_result
 
-    async def _run_gemini(self, messages: List[Dict[str, Any]], tools: List[Dict[str, Any]], chat_id: str, sender_name: str, message_id: str = "", author_jid: str = "") -> str:
+    async def _run_gemini(self, messages: List[Dict[str, Any]], tools: List[Dict[str, Any]], chat_id: str, sender_name: str, message_id: str = "", author_jid: str = "", quoted_info: Optional[Dict[str, Any]] = None) -> str:
         """Runs the agent using Google Gemini native REST endpoint with scoped tools."""
         if not settings.GEMINI_API_KEY:
             return "⚠️ *Configuration Error*: GEMINI_API_KEY is not set in .env."
@@ -1082,9 +1127,18 @@ class ProjectAgent:
 
         async with httpx.AsyncClient(timeout=45.0) as client:
             resp = await client.post(url, json=payload, headers=headers)
+            
+            # Handle rate limit (429) with retry
+            if resp.status_code == 429:
+                logger.warning(f"Gemini 429 Rate Limit encountered. Retrying once after 2.5s...")
+                await asyncio.sleep(2.5)
+                resp = await client.post(url, json=payload, headers=headers)
+
             if resp.status_code != 200:
                 logger.error(f"Gemini error [{resp.status_code}]: {resp.text}")
-                return f"⚠️ LLM Error: {resp.text}"
+                if resp.status_code == 429:
+                    return "⏳ *Hawky is currently rate-limited by the AI provider.* Please wait a moment and try your request again."
+                return "⚠️ *Hawky Error*: Unable to process request with AI provider at this moment. Please try again shortly."
 
             data = resp.json()
             candidates = data.get("candidates", [])
@@ -1100,27 +1154,38 @@ class ProjectAgent:
             if not tool_calls:
                 return "\n".join(text_parts) if text_parts else "Done."
 
-            # Execute tool call
-            first_call = tool_calls[0]
-            fn_name = first_call["name"]
-            fn_args = first_call.get("args", {})
-            tool_result = await execute_tool(fn_name, fn_args, chat_id=chat_id, sender_name=sender_name, message_id=message_id, author_jid=author_jid)
+            # Execute tool calls
+            function_response_parts = []
+            last_tool_result = {}
+            last_fn_name = ""
 
-            # Send tool response back to Gemini (preserving thoughtSignature from model content)
-            contents.append(content)
+            for tc in tool_calls:
+                fn_name = tc["name"]
+                fn_args = tc.get("args", {})
+                last_fn_name = fn_name
 
-            function_response_part: Dict[str, Any] = {
-                "functionResponse": {
-                    "name": fn_name,
-                    "response": {"name": fn_name, "content": tool_result}
+                # Inject quoted context for task updates if missing
+                if fn_name in ("update_task", "update_task_status") and not fn_args.get("quoted_context") and quoted_info:
+                    fn_args["quoted_context"] = quoted_info.get("quoted_body", "")
+
+                tool_result = await execute_tool(fn_name, fn_args, chat_id=chat_id, sender_name=sender_name, message_id=message_id, author_jid=author_jid)
+                last_tool_result = tool_result
+
+                fn_resp: Dict[str, Any] = {
+                    "functionResponse": {
+                        "name": fn_name,
+                        "response": tool_result if isinstance(tool_result, dict) else {"result": tool_result}
+                    }
                 }
-            }
-            if "id" in first_call:
-                function_response_part["functionResponse"]["id"] = first_call["id"]
+                if "id" in tc:
+                    fn_resp["functionResponse"]["id"] = tc["id"]
+                function_response_parts.append(fn_resp)
 
+            # Send tool responses back to Gemini
+            contents.append(content)
             contents.append({
-                "role": "user",
-                "parts": [function_response_part]
+                "role": "function",
+                "parts": function_response_parts
             })
 
             followup_payload = {
@@ -1138,12 +1203,14 @@ class ProjectAgent:
                         generated_texts = [p["text"] for p in f_parts if "text" in p]
                         if generated_texts:
                             return "\n".join(generated_texts)
+                else:
+                    logger.warning(f"Gemini followup call returned {followup_resp.status_code}: {followup_resp.text}")
             except Exception as e:
                 logger.error(f"Gemini followup call error: {e}")
 
-            return format_tool_fallback(fn_name, tool_result)
+            return format_tool_fallback(last_fn_name, last_tool_result)
 
-    async def _run_openai(self, messages: List[Dict[str, Any]], tools: List[Dict[str, Any]], chat_id: str, sender_name: str, message_id: str = "", author_jid: str = "") -> str:
+    async def _run_openai(self, messages: List[Dict[str, Any]], tools: List[Dict[str, Any]], chat_id: str, sender_name: str, message_id: str = "", author_jid: str = "", quoted_info: Optional[Dict[str, Any]] = None) -> str:
         """Runs the agent using OpenAI-compatible API with scoped tools."""
         if not settings.OPENAI_API_KEY:
             return "⚠️ *Configuration Error*: OPENAI_API_KEY is not set in .env."
@@ -1165,9 +1232,18 @@ class ProjectAgent:
 
         async with httpx.AsyncClient(timeout=45.0) as client:
             resp = await client.post(url, json=payload, headers=headers)
+            
+            # Handle rate limit (429) with retry
+            if resp.status_code == 429:
+                logger.warning(f"OpenAI 429 Rate Limit encountered. Retrying once after 2.5s...")
+                await asyncio.sleep(2.5)
+                resp = await client.post(url, json=payload, headers=headers)
+
             if resp.status_code != 200:
                 logger.error(f"OpenAI error [{resp.status_code}]: {resp.text}")
-                return f"⚠️ LLM Error: {resp.text}"
+                if resp.status_code == 429:
+                    return "⏳ *Hawky is currently rate-limited by the AI provider.* Please wait a moment and try your request again."
+                return "⚠️ *Hawky Error*: Unable to process request with AI provider at this moment. Please try again shortly."
 
             data = resp.json()
             choice = data["choices"][0]["message"]
@@ -1183,6 +1259,10 @@ class ProjectAgent:
                     fn_args = json.loads(tool_call["function"]["arguments"])
                 except Exception:
                     fn_args = {}
+
+                # Inject quoted context for task updates if missing
+                if fn_name in ("update_task", "update_task_status") and not fn_args.get("quoted_context") and quoted_info:
+                    fn_args["quoted_context"] = quoted_info.get("quoted_body", "")
 
                 last_tool_result = await execute_tool(fn_name, fn_args, chat_id=chat_id, sender_name=sender_name, message_id=message_id, author_jid=author_jid)
                 messages.append({

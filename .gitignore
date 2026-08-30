@@ -33,6 +33,7 @@ pnpm-debug.log*
 whatsapp_qr.png
 graphify-out/cache/
 bridge/auth_info_baileys/
+data/
 
 # OS / editor
 .DS_Store

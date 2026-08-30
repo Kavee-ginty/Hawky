@@ -5,7 +5,7 @@ from collections import deque
 from fastapi import FastAPI, Request, BackgroundTasks, HTTPException
 from fastapi.responses import JSONResponse, HTMLResponse
 from app.config import settings
-from app.safety import is_bot_mentioned, extract_prompt, extract_quoted_info, deduplicator, rate_limiter
+from app.safety import is_bot_mentioned, extract_prompt, extract_quoted_info, deduplicator, rate_limiter, is_message_stale
 from app.memory import group_memory
 from app.page_manager import group_page_manager
 from app.waha_client import waha_client
@@ -61,6 +61,7 @@ async def process_whatsapp_message(payload: dict):
         author_jid = data.get("author") or data.get("participant") or data.get("from") or ""
         raw_notify_name = data.get("_data", {}).get("notifyName") or data.get("notifyName") or data.get("pushName") or "Team Member"
         body = data.get("body") or data.get("text") or data.get("caption") or ""
+        msg_timestamp = data.get("timestamp") or payload.get("timestamp")
         has_media = bool(data.get("hasMedia", False) or data.get("media") or data.get("mediaUrl"))
         media_url = (
             data.get("mediaUrl")
@@ -82,13 +83,20 @@ async def process_whatsapp_message(payload: dict):
         log_entry["chat"] = chat_id
         log_entry["body"] = body
 
-        # 2. Deduplication Gate
+        # 2. Message Freshness Gate (Drop stale historical sync messages)
+        if is_message_stale(msg_timestamp, max_age_seconds=120):
+            log_entry["action"] = f"Ignored (Stale historical message - {msg_timestamp})"
+            RECENT_LOGS.appendleft(log_entry)
+            logger.info(f"⏩ Dropped stale message {message_id} with timestamp {msg_timestamp}")
+            return
+
+        # 3. Deduplication Gate
         if message_id and deduplicator.is_duplicate(message_id):
             log_entry["action"] = "Ignored (Duplicate message)"
             RECENT_LOGS.appendleft(log_entry)
             return
 
-        # 3. Always record in rolling group memory
+        # 4. Always record in rolling group memory
         group_memory.append(chat_id, sender_name, body, has_media=has_media)
 
         # 4. Mention / Direct Target Gate

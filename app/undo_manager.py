@@ -307,6 +307,22 @@ class UndoManager:
                     else:
                         errors.append(f"Could not restore roster: {res.get('error')}")
 
+                elif action_type == "UPDATE_TASK":
+                    res = await notion_tool.rollback_task_update(
+                        chat_id=chat_id,
+                        target_type=data.get("target_type", "page"),
+                        previous_title=data.get("previous_title", ""),
+                        page_id=data.get("page_id"),
+                        block_id=data.get("block_id"),
+                        previous_checked=data.get("previous_checked", False),
+                        status_block_id=data.get("status_block_id"),
+                        previous_status=data.get("previous_status")
+                    )
+                    if res.get("success"):
+                        undone_actions.append(f"Reverted task title/status back to '*{data.get('previous_title')}*'")
+                    else:
+                        errors.append(f"Could not revert task update: {res.get('error')}")
+
             except Exception as e:
                 logger.exception(f"Error during rollback: {e}")
                 errors.append(f"Error undoing '{m.description}': {str(e)}")

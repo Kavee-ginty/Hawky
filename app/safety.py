@@ -1,5 +1,8 @@
 import time
+import os
+import json
 import re
+from pathlib import Path
 from typing import Dict, List, Optional, Any
 from collections import OrderedDict
 import logging
@@ -8,11 +11,36 @@ logger = logging.getLogger(__name__)
 
 
 class MessageDeduplicator:
-    """In-memory LRU + TTL cache to deduplicate webhook events and prevent double execution."""
-    def __init__(self, max_size: int = 1000, ttl_seconds: int = 600):
+    """Persistent + LRU + TTL cache to deduplicate webhook events and prevent double execution across restarts."""
+    def __init__(self, max_size: int = 2000, ttl_seconds: int = 1800, cache_file: str = "data/dedup_cache.json"):
         self.max_size = max_size
         self.ttl_seconds = ttl_seconds
+        self.cache_file = Path(cache_file)
         self._cache: OrderedDict[str, float] = OrderedDict()
+        self._load()
+
+    def _load(self) -> None:
+        """Loads cached message IDs from persistent disk storage."""
+        try:
+            if self.cache_file.exists():
+                with open(self.cache_file, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    now = time.time()
+                    for mid, ts in data.items():
+                        if now - ts <= self.ttl_seconds:
+                            self._cache[mid] = ts
+                logger.info(f"Loaded {len(self._cache)} cached message IDs from {self.cache_file}")
+        except Exception as e:
+            logger.warning(f"Failed to load dedup cache: {e}")
+
+    def _save(self) -> None:
+        """Saves current cache to disk storage."""
+        try:
+            self.cache_file.parent.mkdir(parents=True, exist_ok=True)
+            with open(self.cache_file, "w", encoding="utf-8") as f:
+                json.dump(dict(self._cache), f)
+        except Exception as e:
+            logger.debug(f"Failed to save dedup cache: {e}")
 
     def is_duplicate(self, message_id: str) -> bool:
         if not message_id:
@@ -24,15 +52,20 @@ class MessageDeduplicator:
         self._cache[message_id] = now
         if len(self._cache) > self.max_size:
             self._cache.popitem(last=False)
+        self._save()
         return False
 
     def _cleanup(self, now: float) -> None:
+        mutated = False
         while self._cache:
             first_key, first_time = next(iter(self._cache.items()))
             if now - first_time > self.ttl_seconds:
                 self._cache.pop(first_key)
+                mutated = True
             else:
                 break
+        if mutated:
+            self._save()
 
 
 class RateLimiter:
@@ -57,6 +90,21 @@ class RateLimiter:
 
 deduplicator = MessageDeduplicator()
 rate_limiter = RateLimiter()
+
+
+def is_message_stale(timestamp: Optional[Any], max_age_seconds: int = 120) -> bool:
+    """Checks if a message timestamp is older than max_age_seconds."""
+    if timestamp is None or timestamp == "" or timestamp == 0:
+        return False
+    try:
+        ts = float(timestamp)
+        # Convert milliseconds to seconds if needed
+        if ts > 1e11:
+            ts = ts / 1000.0
+        now = time.time()
+        return (now - ts) > max_age_seconds
+    except Exception:
+        return False
 
 
 def is_bot_mentioned(payload: dict, bot_phone_number: str) -> bool:

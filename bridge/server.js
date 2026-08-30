@@ -76,14 +76,28 @@ async function startWhatsApp() {
         }
     });
 
+const bridgeStartTime = Math.floor(Date.now() / 1000);
+
     // Handle Incoming Messages & Forward to Agent Webhook
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
         for (const msg of messages) {
             if (!msg.message) continue;
 
+            const messageId = msg.key.id;
+
+            // Extract timestamp & filter out historical messages synced on startup/reconnection
+            const rawTimestamp = msg.messageTimestamp;
+            const msgTimestamp = typeof rawTimestamp === 'number'
+                ? rawTimestamp
+                : (rawTimestamp && typeof rawTimestamp.low === 'number' ? rawTimestamp.low : Number(rawTimestamp || 0));
+
+            if (msgTimestamp && msgTimestamp < bridgeStartTime - 10) {
+                console.log(`⏩ [Skipping Historic Message] ID: ${messageId} | Timestamp: ${msgTimestamp} < Bridge Start: ${bridgeStartTime}`);
+                continue;
+            }
+
             const from = msg.key.remoteJid;
             const fromMe = msg.key.fromMe;
-            const messageId = msg.key.id;
             const participant = msg.key.participant || msg.participant || from;
             const pushName = msg.pushName || (fromMe ? 'Me' : 'User');
 
@@ -113,6 +127,7 @@ async function startWhatsApp() {
                 botJid: sock?.user?.id || 'REDACTED:2@s.whatsapp.net',
                 data: {
                     id: messageId,
+                    timestamp: msgTimestamp || Math.floor(Date.now() / 1000),
                     from: from,
                     fromMe: fromMe,
                     body: body,
