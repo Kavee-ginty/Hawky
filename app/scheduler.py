@@ -114,6 +114,26 @@ class AsyncMeetingScheduler:
             "message": f"Meeting '{meeting_title}' scheduled for {formatted_time} at {location}. Reminder set for {reminder_minutes_before} minutes before."
         }
 
+    def cancel_job(self, job_id: str) -> bool:
+        """Cancels a specific scheduled reminder task."""
+        task = self._jobs.pop(job_id, None)
+        if task:
+            task.cancel()
+            logger.info(f"Cancelled scheduled job '{job_id}'")
+            return True
+        return False
+
+    def cancel_meetings_for_chat(self, chat_id: str, title: Optional[str] = None) -> int:
+        """Cancels all active meeting timers matching chat_id."""
+        cancelled_count = 0
+        for jid, task in list(self._jobs.items()):
+            if f"meeting_{chat_id}" in jid:
+                task.cancel()
+                self._jobs.pop(jid, None)
+                cancelled_count += 1
+                logger.info(f"Cancelled meeting reminder timer '{jid}' for chat {chat_id}")
+        return cancelled_count
+
     def cancel_all(self) -> None:
         """Cancels all pending background timers (e.g. on shutdown)."""
         for jid, task in list(self._jobs.items()):

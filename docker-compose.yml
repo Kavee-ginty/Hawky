@@ -1,4 +1,4 @@
-﻿version: '3.8'
+version: '3.8'
 
 services:
   # 1. WhatsApp Gateway (WAHA - WhatsApp HTTP API)
@@ -9,12 +9,15 @@ services:
     ports:
       - "3000:3000"
     environment:
+      - WAHA_NO_API_KEY=true
       - WAHA_ZIP_LOGS=true
       - WAHA_PRINT_QR=true
       - WAHA_DASHBOARD_ENABLED=true
       - WAHA_DASHBOARD_USERNAME=${WAHA_DASHBOARD_USERNAME:?Required}
       - WAHA_DASHBOARD_PASSWORD=${WAHA_DASHBOARD_PASSWORD:?Required}
       # Automatically forward all group/chat events to the agent webhook
+      - WHATSAPP_HOOK_URL=http://app:8000/webhook
+      - WHATSAPP_HOOK_EVENTS=message,message.any
       - WAHA_WEBHOOK_URL=http://app:8000/webhook
       - WAHA_WEBHOOK_EVENTS=message,message.any
     volumes:

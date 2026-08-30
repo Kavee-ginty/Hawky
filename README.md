@@ -1,3 +1,13 @@
+---
+title: Hawky AI Project Manager
+emoji: 🦅
+colorFrom: blue
+colorTo: indigo
+sdk: docker
+app_port: 7860
+pinned: false
+---
+
 # 🦅 Hawky — WhatsApp Project Management Agent
 
 An autonomous WhatsApp group assistant that bridges project planning chats directly with **Notion**. Team members can tag the bot to log tasks, update statuses, upload files, and check progress using plain English.
@@ -116,6 +126,9 @@ docker compose up -d
 | @Hawky search workspace for 'onboarding guide' | Runs `notion_search` across Notion and connected sources. |
 | @Hawky list members in our Notion workspace | Runs `notion_get_users` to retrieve workspace collaborators. |
 | @Hawky add comment to sprint page: 'Sprint review tomorrow at 2 PM' | Adds discussion comment directly to Notion page. |
+| *(Reply to command message)* @Hawky undo | Initiates undo for that specific message and asks Project Leader for confirmation. |
+| @Hawky confirm undo | (Project Leader only) Confirms and executes rollback strictly for target message. |
+| @Hawky cancel undo | (Project Leader only) Cancels the pending undo request. |
 | @Hawky give me a project progress summary | Analyzes all tasks and returns a breakdown of completion rates and blockers. |
 
 ---

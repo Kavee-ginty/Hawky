@@ -17,6 +17,10 @@ class IntentType(str, Enum):
     COLLABORATION = "COLLABORATION"
     DATABASE_ADMIN = "DATABASE_ADMIN"
     FILE_ATTACHMENT = "FILE_ATTACHMENT"
+    UNDO_ACTION = "UNDO_ACTION"
+    CONFIRM_UNDO = "CONFIRM_UNDO"
+    CANCEL_UNDO = "CANCEL_UNDO"
+    ACTION_HISTORY = "ACTION_HISTORY"
     CONVERSATIONAL_HELP = "CONVERSATIONAL_HELP"
     GENERAL_REASONING = "GENERAL_REASONING"
 
@@ -43,7 +47,38 @@ class FastPathClassifier:
                     re.IGNORECASE,
                 ),
             ),
-            # 2. Project Reporting & Standup
+            # 2. Undo Confirmation & Cancellation
+            (
+                IntentType.CONFIRM_UNDO,
+                re.compile(
+                    r"^(confirm undo|confirm rollback|yes confirm undo|confirm)[\?!.\s]*$",
+                    re.IGNORECASE,
+                ),
+            ),
+            (
+                IntentType.CANCEL_UNDO,
+                re.compile(
+                    r"^(cancel undo|dismiss undo|reject undo|cancel)[\?!.\s]*$",
+                    re.IGNORECASE,
+                ),
+            ),
+            # 3. Undo Request
+            (
+                IntentType.UNDO_ACTION,
+                re.compile(
+                    r"\b(undo|revert|rollback)\b",
+                    re.IGNORECASE,
+                ),
+            ),
+            # 4. Action History & Audit Log
+            (
+                IntentType.ACTION_HISTORY,
+                re.compile(
+                    r"\b(action history|undo history|recent changes|what changes were made|change log|show history|list history)\b",
+                    re.IGNORECASE,
+                ),
+            ),
+            # 4. Project Reporting & Standup
             (
                 IntentType.PROJECT_REPORTING,
                 re.compile(
@@ -51,7 +86,7 @@ class FastPathClassifier:
                     re.IGNORECASE,
                 ),
             ),
-            # 3. File, Receipts & Media Attachment (Recording Purchases)
+            # 5. File, Receipts & Media Attachment (Recording Purchases)
             (
                 IntentType.FILE_ATTACHMENT,
                 re.compile(
@@ -59,7 +94,7 @@ class FastPathClassifier:
                     re.IGNORECASE,
                 ),
             ),
-            # 4. Task Management, Assignments & Meetings
+            # 6. Task Management, Assignments & Meetings
             (
                 IntentType.TASK_MANAGEMENT,
                 re.compile(
@@ -67,7 +102,7 @@ class FastPathClassifier:
                     re.IGNORECASE,
                 ),
             ),
-            # 5. Workspace Search, Fetch & Query Receipts
+            # 7. Workspace Search, Fetch & Query Receipts
             (
                 IntentType.WORKSPACE_SEARCH,
                 re.compile(
@@ -75,7 +110,7 @@ class FastPathClassifier:
                     re.IGNORECASE,
                 ),
             ),
-            # 6. Collaboration, Roster & Team
+            # 8. Collaboration, Roster & Team
             (
                 IntentType.COLLABORATION,
                 re.compile(
@@ -83,7 +118,7 @@ class FastPathClassifier:
                     re.IGNORECASE,
                 ),
             ),
-            # 7. Database & Project Workspace Administration
+            # 9. Database & Project Workspace Administration
             (
                 IntentType.DATABASE_ADMIN,
                 re.compile(

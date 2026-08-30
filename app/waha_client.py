@@ -1,4 +1,4 @@
-﻿import httpx
+import httpx
 import logging
 from typing import Optional, Dict, Any
 from app.config import settings
@@ -17,7 +17,7 @@ class WahaClient:
         if api_key:
             self.headers["X-Api-Key"] = api_key
 
-    async def send_text(self, chat_id: str, text: str, reply_to: Optional[str] = None) -> bool:
+    async def send_text(self, chat_id: str, text: str, reply_to: Optional[str] = None) -> Any:
         """Sends a plain text message or formatted markdown reply to a WhatsApp chat."""
         url = f"{self.base_url}/api/sendText"
         payload = {
@@ -32,7 +32,10 @@ class WahaClient:
             async with httpx.AsyncClient(timeout=15.0) as client:
                 resp = await client.post(url, json=payload, headers=self.headers)
                 if resp.status_code in (200, 201):
-                    return True
+                    try:
+                        return resp.json()
+                    except Exception:
+                        return True
                 logger.error(f"WAHA sendText failed [{resp.status_code}]: {resp.text}")
                 return False
         except Exception as e:

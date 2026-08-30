@@ -400,5 +400,30 @@ class GroupPageManager:
         clean_fallback = fallback_name if fallback_name and not fallback_name.isdigit() else "Team Member"
         return clean_fallback, "Member"
 
+    def get_project_leader(self, chat_id: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+        """Returns (leader_name, leader_tag, clean_id) of the Project Leader if registered."""
+        members = self._cache.get(chat_id, {}).get("members", {})
+        for clean_key, mem in members.items():
+            role = mem.get("role", "").lower()
+            if "leader" in role or "lead" in role or "manager" in role or "owner" in role:
+                return mem.get("name"), mem.get("tag"), clean_key
+        return None, None, None
+
+    def is_leader(self, chat_id: str, author_jid: str, sender_name: str = "") -> bool:
+        """Checks if a user is the designated Project Leader or if no leader is set yet."""
+        leader_name, leader_tag, leader_key = self.get_project_leader(chat_id)
+        if not leader_name and not leader_key:
+            # No leader registered yet -> allow member confirmation
+            return True
+
+        clean_author = self._clean_id(author_jid).lower()
+        if leader_key and (leader_key in clean_author or clean_author in leader_key):
+            return True
+        if leader_name and sender_name and (leader_name.lower() == sender_name.lower() or leader_name.lower() in sender_name.lower()):
+            return True
+        if leader_tag and clean_author and self._clean_id(leader_tag).lower() in clean_author:
+            return True
+        return False
+
 
 group_page_manager = GroupPageManager()

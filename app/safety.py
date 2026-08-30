@@ -1,6 +1,6 @@
 import time
 import re
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Any
 from collections import OrderedDict
 import logging
 
@@ -65,7 +65,7 @@ def is_bot_mentioned(payload: dict, bot_phone_number: str) -> bool:
     Supports phone number mentions, LID mentions, natural name references ('hawky'),
     and media messages containing expense/task keywords.
     """
-    data = payload.get("data") or payload
+    data = payload.get("payload") or payload.get("data") or payload
     from_me = data.get("fromMe", False)
 
     from app.config import settings
@@ -85,17 +85,23 @@ def is_bot_mentioned(payload: dict, bot_phone_number: str) -> bool:
 
     body = (data.get("body") or data.get("text") or data.get("caption") or "").lower()
     has_media = data.get("hasMedia", False) or bool(data.get("mediaUrl"))
-    mentioned_list = data.get("mentionedJidList") or data.get("_data", {}).get("mentionedJidList") or []
+    mentioned_list = (
+        data.get("mentionedJidList")
+        or data.get("mentionedIds")
+        or data.get("mentions")
+        or data.get("_data", {}).get("mentionedJidList")
+        or []
+    )
     quoted_participant = str(
         data.get("quotedMsg", {}).get("participant")
+        or data.get("quotedMsg", {}).get("from")
         or data.get("_data", {}).get("quotedParticipant")
         or ""
     )
 
-    # 1. Check text body for @<id> or name references
-    has_text_mention = any(f"@{bid}" in body for bid in bot_ids)
-    if "@bot" in body or "@hawky" in body or "hawky" in body or "hawky," in body or "hawky:" in body:
-        has_text_mention = True
+    # 1. Check text body for explicit @<id>, @hawky, @bot tags, or direct greeting (e.g. 'Hi hawky')
+    has_greeting = bool(re.search(r"\b(hi|hello|hey)\s+hawky\b", body, re.IGNORECASE))
+    has_text_mention = any(f"@{bid}" in body for bid in bot_ids) or "@bot" in body or "@hawky" in body or has_greeting
 
     # 2. Check media with expense/task context (e.g. receipt or PDF upload in group)
     if has_media and any(kw in body for kw in ("receipt", "invoice", "bought", "purchase", "pdf", "tasks", "attach")):
@@ -112,9 +118,9 @@ def is_bot_mentioned(payload: dict, bot_phone_number: str) -> bool:
 
     is_mentioned = has_text_mention or has_jid_mention or has_quote_mention
 
-    # If message was sent from the bot's own device, only reply if explicitly tagged with @mention
+    # If message was sent from the bot's own device, only reply if explicitly tagged with @mention or greeting
     if from_me:
-        return is_mentioned and ("@hawky" in body or "@bot" in body or any(f"@{bid}" in body for bid in bot_ids))
+        return is_mentioned and ("@hawky" in body or "@bot" in body or has_greeting or any(f"@{bid}" in body for bid in bot_ids))
 
     # Check if direct 1-on-1 message (not a group)
     chat_id = data.get("from") or data.get("chatId") or ""
@@ -125,7 +131,7 @@ def is_bot_mentioned(payload: dict, bot_phone_number: str) -> bool:
 
 
 def extract_prompt(raw_text: str, bot_phone_number: str) -> str:
-    """Strips the bot @mention tags (phone number, LID, @bot, @hawky, hawky:) from the message."""
+    """Strips the bot @mention tags (phone number, LID, @bot, @hawky, greeting) from the message."""
     if not raw_text:
         return ""
     from app.config import settings
@@ -137,7 +143,46 @@ def extract_prompt(raw_text: str, bot_phone_number: str) -> str:
     for bid in bot_ids:
         cleaned = re.sub(rf"@{bid}(?:@[\w\.]+)?", "", cleaned, flags=re.IGNORECASE)
 
-    cleaned = re.sub(r"@bot\b|@hawky\b|^\s*hawky\s*[,:]?\s*", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"@bot\b|@hawky\b", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"^\s*(hi|hello|hey)\s+hawky\s*[,:]?\s*", "", cleaned, flags=re.IGNORECASE)
     # Also strip any leading mention pattern like @1234567890 if at start
     cleaned = re.sub(r"^@\d+\s*", "", cleaned.strip())
     return cleaned.strip()
+
+
+def extract_quoted_info(payload: dict) -> Dict[str, Any]:
+    """Extracts quoted (replied-to) message details from WAHA webhook payload."""
+    data = payload.get("payload") or payload.get("data") or payload
+    quoted_msg = data.get("quotedMsg") or data.get("replyTo") or data.get("_data", {}).get("quotedMsg") or {}
+    
+    quoted_id = (
+        data.get("replyTo", {}).get("id")
+        or (quoted_msg.get("id") if isinstance(quoted_msg, dict) else "")
+        or data.get("_data", {}).get("quotedStanzaID")
+        or data.get("quotedMsgId")
+        or ""
+    )
+    
+    quoted_body = ""
+    if isinstance(quoted_msg, dict):
+        quoted_body = (
+            quoted_msg.get("body")
+            or quoted_msg.get("text")
+            or quoted_msg.get("caption")
+            or quoted_msg.get("conversation")
+            or ""
+        )
+    
+    quoted_author = (
+        data.get("quotedParticipant")
+        or data.get("_data", {}).get("quotedParticipant")
+        or (quoted_msg.get("participant") if isinstance(quoted_msg, dict) else "")
+        or (quoted_msg.get("from") if isinstance(quoted_msg, dict) else "")
+        or ""
+    )
+    
+    return {
+        "quoted_id": str(quoted_id).strip() if quoted_id else None,
+        "quoted_body": str(quoted_body).strip(),
+        "quoted_author": str(quoted_author).strip()
+    }

@@ -310,6 +310,33 @@ TOOLS_DEFINITIONS = [
         }
     },
 
+    {
+        "type": "function",
+        "function": {
+            "name": "undo_changes",
+            "description": "Revert or rollback the most recent project change(s) in Notion and workspace state.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "steps": {"type": "integer", "description": "Number of recent changes to undo sequentially (default: 1)"}
+                }
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_action_history",
+            "description": "List the history stack of recent reversible project changes and mutations in this chat.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "limit": {"type": "integer", "description": "Number of recent changes to list (default: 5)"}
+                }
+            }
+        }
+    },
+
     # 2. Notion MCP Tools
     {
         "type": "function",
@@ -527,27 +554,34 @@ TOOLS_DEFINITIONS = [
 
 # Map intent to allowed tool subset
 TOOL_SCOPES: Dict[IntentType, List[str]] = {
+    IntentType.UNDO_ACTION: [
+        "undo_changes", "get_action_history"
+    ],
+    IntentType.ACTION_HISTORY: [
+        "get_action_history", "undo_changes"
+    ],
     IntentType.TASK_MANAGEMENT: [
         "create_task", "query_tasks", "update_task_status", "log_progress",
-        "create_group_tasks", "assign_task", "query_member_tasks", "query_receipts", "schedule_meeting", "add_subtasks_from_content"
+        "create_group_tasks", "assign_task", "query_member_tasks", "query_receipts", "schedule_meeting", "add_subtasks_from_content",
+        "undo_changes", "get_action_history"
     ],
     IntentType.WORKSPACE_SEARCH: [
         "notion_search", "notion_fetch", "notion_query_meeting_notes", "query_member_tasks", "query_receipts"
     ],
     IntentType.PROJECT_REPORTING: [
-        "get_project_summary", "notion_query_data_sources", "query_tasks", "query_member_tasks", "query_receipts"
+        "get_project_summary", "notion_query_data_sources", "query_tasks", "query_member_tasks", "query_receipts", "get_action_history"
     ],
     IntentType.COLLABORATION: [
         "register_roster_members", "set_member_role", "notion_create_comment", "notion_get_comments",
-        "notion_get_users", "notion_get_teams", "get_project_summary", "schedule_meeting"
+        "notion_get_users", "notion_get_teams", "get_project_summary", "schedule_meeting", "undo_changes"
     ],
     IntentType.DATABASE_ADMIN: [
         "ensure_project_page", "notion_create_database", "notion_create_pages", "notion_update_page",
-        "create_group_tasks", "register_roster_members"
+        "create_group_tasks", "register_roster_members", "undo_changes"
     ],
     IntentType.FILE_ATTACHMENT: [
         "log_receipt_expense", "query_receipts", "add_subtasks_from_content", "attach_file_to_task",
-        "notion_create_file_upload", "notion_create_attachment", "create_group_tasks"
+        "notion_create_file_upload", "notion_create_attachment", "create_group_tasks", "undo_changes"
     ],
     IntentType.CONVERSATIONAL_HELP: [],
     IntentType.GENERAL_REASONING: [
@@ -568,6 +602,10 @@ def get_help_menu() -> str:
         "• `@Hawky create tasks: Hardware, Software, Shopping`\n"
         "• `@Hawky assign Bob for Shopping and Alice for Software`\n"
         "• `@Hawky what are my tasks?`\n\n"
+        "↩️ *Reply-Targeted Undo (with Leader Confirmation):*\n"
+        "• Reply (quote) to any command message: `@Hawky undo`\n"
+        "• Leader confirms: `@Hawky confirm undo`\n"
+        "• Leader cancels: `@Hawky cancel undo`\n\n"
         "🔍 *Notion & Workspace Search:*\n"
         "• `@Hawky search docs for 'onboarding'`\n"
         "• `@Hawky fetch page <URL or UUID>`\n\n"
@@ -590,7 +628,14 @@ def get_scoped_tools(intent: IntentType) -> List[Dict[str, Any]]:
     return [t for t in TOOLS_DEFINITIONS if t["function"]["name"] in allowed_names]
 
 
-async def execute_tool(name: str, args: Dict[str, Any], chat_id: str = "default", sender_name: str = "Team Member") -> Dict[str, Any]:
+async def execute_tool(
+    name: str,
+    args: Dict[str, Any],
+    chat_id: str = "default",
+    sender_name: str = "Team Member",
+    message_id: str = "",
+    author_jid: str = ""
+) -> Dict[str, Any]:
     """Dispatches tool calls across Core PM, Notion MCP, and Pure Notion Page PM tools."""
     logger.info(f"Executing tool: {name} with args: {args} for chat {chat_id}")
     clean_name = name.replace("-", "_").lower()
@@ -603,25 +648,29 @@ async def execute_tool(name: str, args: Dict[str, Any], chat_id: str = "default"
     elif clean_name == "register_roster_members":
         return await notion_tool.register_roster_members(
             chat_id=chat_id,
-            members=args.get("members", [])
+            members=args.get("members", []),
+            message_id=message_id
         )
     elif clean_name == "set_member_role":
         target = args.get("member_name_or_tag") or sender_name
         return await notion_tool.set_member_role(
             chat_id=chat_id,
             member_name_or_tag=target,
-            role=args.get("role", "Project Leader")
+            role=args.get("role", "Project Leader"),
+            message_id=message_id
         )
     elif clean_name == "create_group_tasks":
         return await notion_tool.create_group_tasks(
             chat_id=chat_id,
-            tasks=args.get("tasks", [])
+            tasks=args.get("tasks", []),
+            message_id=message_id
         )
     elif clean_name == "assign_task":
         return await notion_tool.assign_task(
             chat_id=chat_id,
             task_name=args.get("task_name", ""),
-            assignee_name=args.get("assignee_name", "")
+            assignee_name=args.get("assignee_name", ""),
+            message_id=message_id
         )
     elif clean_name == "log_receipt_expense":
         return await notion_tool.log_receipt_expense(
@@ -631,7 +680,8 @@ async def execute_tool(name: str, args: Dict[str, Any], chat_id: str = "default"
             total_amount=float(args.get("total_amount", 0.0)),
             currency=args.get("currency", "USD"),
             image_url=args.get("image_url"),
-            logged_by=sender_name
+            logged_by=sender_name,
+            message_id=message_id
         )
     elif clean_name == "query_receipts":
         return await notion_tool.query_receipts(
@@ -645,13 +695,15 @@ async def execute_tool(name: str, args: Dict[str, Any], chat_id: str = "default"
             datetime_str=args.get("datetime_str", "tomorrow 9 am"),
             location=args.get("location", "Sentra Court"),
             reminder_minutes=int(args.get("reminder_minutes", 15)),
-            attendees=sender_name
+            attendees=sender_name,
+            message_id=message_id
         )
     elif clean_name == "add_subtasks_from_content":
         return await notion_tool.add_subtasks_from_content(
             chat_id=chat_id,
             task_name=args.get("task_name", "Software Development"),
-            subtasks=args.get("subtasks", [])
+            subtasks=args.get("subtasks", []),
+            message_id=message_id
         )
     elif clean_name == "query_member_tasks":
         target_member = args.get("member_name") or sender_name
@@ -697,6 +749,22 @@ async def execute_tool(name: str, args: Dict[str, Any], chat_id: str = "default"
             filename=args.get("filename", "Attachment"),
             chat_id=chat_id
         )
+    elif clean_name in ("undo_changes", "undo", "rollback"):
+        from app.undo_manager import undo_manager
+        target_id = args.get("quoted_id") or args.get("target_message_id")
+        return undo_manager.initiate_undo_request(
+            chat_id=chat_id,
+            quoted_id=target_id,
+            requester_name=sender_name,
+            requester_jid=author_jid,
+            quoted_body=args.get("quoted_body", "")
+        )
+    elif clean_name in ("confirm_undo", "confirm"):
+        from app.undo_manager import undo_manager
+        return await undo_manager.confirm_undo(chat_id=chat_id, sender_name=sender_name, sender_jid=author_jid)
+    elif clean_name in ("cancel_undo", "cancel"):
+        from app.undo_manager import undo_manager
+        return undo_manager.cancel_undo(chat_id=chat_id, sender_name=sender_name)
 
     # Notion MCP Tools
     elif clean_name in ("notion_search", "search"):
@@ -892,6 +960,9 @@ class ProjectAgent:
         chat_id: str = "default",
         sender_name: str = "Team Member",
         intent_result: Optional[IntentResult] = None,
+        message_id: str = "",
+        author_jid: str = "",
+        quoted_info: Optional[Dict[str, Any]] = None,
     ) -> Tuple[str, IntentResult]:
         """Runs the agent, dynamically scoping tools and ingesting media."""
         # 1. Multimodal pre-processing (Receipt OCR or PDF task breakdown)
@@ -916,7 +987,7 @@ class ProjectAgent:
                 has_media=bool(attached_media_url),
             )
 
-        # 3. Fast-Path Conversational Return
+        # 3. Fast-Path Handlers for Help, Undo, Confirm, and Cancel
         if intent_result.intent == IntentType.CONVERSATIONAL_HELP and intent_result.tier == "fast_path":
             clean_p = user_prompt.strip().lower()
             if any(w in clean_p for w in ("help", "menu", "commands", "what can you do", "who are you")):
@@ -925,6 +996,29 @@ class ProjectAgent:
                 return f"👋 Hello! I am *Hawky*, your project management assistant. Tag me with tasks, search queries, or type `@Hawky help` to see all commands!", intent_result
             elif "ping" in clean_p or "test" in clean_p:
                 return "🏓 Pong! Hawky is active and connected to Notion.", intent_result
+
+        if intent_result.intent == IntentType.CONFIRM_UNDO:
+            from app.undo_manager import undo_manager
+            res = await undo_manager.confirm_undo(chat_id=chat_id, sender_name=sender_name, sender_jid=author_jid)
+            return res["message"], intent_result
+
+        if intent_result.intent == IntentType.CANCEL_UNDO:
+            from app.undo_manager import undo_manager
+            res = undo_manager.cancel_undo(chat_id=chat_id, sender_name=sender_name)
+            return res["message"], intent_result
+
+        if intent_result.intent == IntentType.UNDO_ACTION:
+            from app.undo_manager import undo_manager
+            q_id = (quoted_info or {}).get("quoted_id")
+            q_body = (quoted_info or {}).get("quoted_body", "")
+            res = undo_manager.initiate_undo_request(
+                chat_id=chat_id,
+                quoted_id=q_id,
+                requester_name=sender_name,
+                requester_jid=author_jid,
+                quoted_body=q_body
+            )
+            return res["message"], intent_result
 
         # 4. Dynamic Tool Scoping
         scoped_tools = get_scoped_tools(intent_result.intent)
@@ -947,13 +1041,13 @@ class ProjectAgent:
         messages.append({"role": "user", "content": user_full_message})
 
         if settings.LLM_PROVIDER.lower() == "openai" or (not settings.GEMINI_API_KEY and settings.OPENAI_API_KEY):
-            reply = await self._run_openai(messages, tools=scoped_tools, chat_id=chat_id, sender_name=sender_name)
+            reply = await self._run_openai(messages, tools=scoped_tools, chat_id=chat_id, sender_name=sender_name, message_id=message_id, author_jid=author_jid)
         else:
-            reply = await self._run_gemini(messages, tools=scoped_tools, chat_id=chat_id, sender_name=sender_name)
+            reply = await self._run_gemini(messages, tools=scoped_tools, chat_id=chat_id, sender_name=sender_name, message_id=message_id, author_jid=author_jid)
 
         return reply, intent_result
 
-    async def _run_gemini(self, messages: List[Dict[str, Any]], tools: List[Dict[str, Any]], chat_id: str, sender_name: str) -> str:
+    async def _run_gemini(self, messages: List[Dict[str, Any]], tools: List[Dict[str, Any]], chat_id: str, sender_name: str, message_id: str = "", author_jid: str = "") -> str:
         """Runs the agent using Google Gemini native REST endpoint with scoped tools."""
         if not settings.GEMINI_API_KEY:
             return "⚠️ *Configuration Error*: GEMINI_API_KEY is not set in .env."
@@ -1010,7 +1104,7 @@ class ProjectAgent:
             first_call = tool_calls[0]
             fn_name = first_call["name"]
             fn_args = first_call.get("args", {})
-            tool_result = await execute_tool(fn_name, fn_args, chat_id=chat_id, sender_name=sender_name)
+            tool_result = await execute_tool(fn_name, fn_args, chat_id=chat_id, sender_name=sender_name, message_id=message_id, author_jid=author_jid)
 
             # Send tool response back to Gemini (preserving thoughtSignature from model content)
             contents.append(content)
@@ -1049,7 +1143,7 @@ class ProjectAgent:
 
             return format_tool_fallback(fn_name, tool_result)
 
-    async def _run_openai(self, messages: List[Dict[str, Any]], tools: List[Dict[str, Any]], chat_id: str, sender_name: str) -> str:
+    async def _run_openai(self, messages: List[Dict[str, Any]], tools: List[Dict[str, Any]], chat_id: str, sender_name: str, message_id: str = "", author_jid: str = "") -> str:
         """Runs the agent using OpenAI-compatible API with scoped tools."""
         if not settings.OPENAI_API_KEY:
             return "⚠️ *Configuration Error*: OPENAI_API_KEY is not set in .env."
@@ -1090,7 +1184,7 @@ class ProjectAgent:
                 except Exception:
                     fn_args = {}
 
-                last_tool_result = await execute_tool(fn_name, fn_args, chat_id=chat_id, sender_name=sender_name)
+                last_tool_result = await execute_tool(fn_name, fn_args, chat_id=chat_id, sender_name=sender_name, message_id=message_id, author_jid=author_jid)
                 messages.append({
                     "role": "tool",
                     "tool_call_id": tool_call["id"],

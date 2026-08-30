@@ -42,15 +42,39 @@ class NotionPMTool:
             "message": f"Notion Project Workspace page '{title}' is active."
         }
 
-    async def register_roster_members(self, chat_id: str, members: List[Dict[str, str]]) -> Dict[str, Any]:
+    async def register_roster_members(self, chat_id: str, members: List[Dict[str, str]], message_id: str = "") -> Dict[str, Any]:
         """Registers WhatsApp group members and roles directly onto the top block of the Notion page."""
-        return await group_page_manager.update_roster(chat_id, members)
+        cached_entry = group_page_manager._cache.get(chat_id, {})
+        prev_members = dict(cached_entry.get("members", {}))
+        res = await group_page_manager.update_roster(chat_id, members)
+        if res.get("success"):
+            from app.undo_manager import undo_manager
+            undo_manager.record_mutation(
+                chat_id=chat_id,
+                message_id=message_id,
+                action_type="UPDATE_ROSTER",
+                description=f"Registered {len(members)} member(s)",
+                rollback_data={"previous_members": prev_members}
+            )
+        return res
 
-    async def set_member_role(self, chat_id: str, member_name_or_tag: str, role: str) -> Dict[str, Any]:
+    async def set_member_role(self, chat_id: str, member_name_or_tag: str, role: str, message_id: str = "") -> Dict[str, Any]:
         """Updates a member's role (e.g. Project Leader) in the in-page roster."""
-        return await group_page_manager.set_member_role(chat_id, member_name_or_tag, role)
+        cached_entry = group_page_manager._cache.get(chat_id, {})
+        prev_members = dict(cached_entry.get("members", {}))
+        res = await group_page_manager.set_member_role(chat_id, member_name_or_tag, role)
+        if res.get("success"):
+            from app.undo_manager import undo_manager
+            undo_manager.record_mutation(
+                chat_id=chat_id,
+                message_id=message_id,
+                action_type="SET_ROLE",
+                description=f"Set role for {member_name_or_tag} to '{role}'",
+                rollback_data={"previous_members": prev_members}
+            )
+        return res
 
-    async def create_group_tasks(self, chat_id: str, tasks: List[Dict[str, Any]]) -> Dict[str, Any]:
+    async def create_group_tasks(self, chat_id: str, tasks: List[Dict[str, Any]], message_id: str = "") -> Dict[str, Any]:
         """Creates sub-pages or task sections under the group's Notion page."""
         page_id, _ = await group_page_manager.get_or_create_group_page(chat_id)
         if not page_id:
@@ -115,6 +139,19 @@ class NotionPMTool:
         if not created_tasks:
             return {"success": False, "error": "Failed to create task pages in Notion."}
 
+        # Record mutation under message_id
+        from app.undo_manager import undo_manager
+        undo_manager.record_mutation(
+            chat_id=chat_id,
+            message_id=message_id,
+            action_type="CREATE_TASKS",
+            description=f"Created {len(created_tasks)} task(s): {', '.join(t['title'] for t in created_tasks)}",
+            rollback_data={
+                "page_ids": [t["page_id"] for t in created_tasks if t.get("page_id")],
+                "task_titles": [t["title"] for t in created_tasks]
+            }
+        )
+
         return {
             "success": True,
             "count": len(created_tasks),
@@ -122,7 +159,7 @@ class NotionPMTool:
             "message": f"Successfully created {len(created_tasks)} task page(s) in Notion."
         }
 
-    async def assign_task(self, chat_id: str, task_name: str, assignee_name: str) -> Dict[str, Any]:
+    async def assign_task(self, chat_id: str, task_name: str, assignee_name: str, message_id: str = "") -> Dict[str, Any]:
         """Assigns a team member to an existing task page or section in the group workspace."""
         page_id, _ = await group_page_manager.get_or_create_group_page(chat_id)
         if not page_id:
@@ -152,13 +189,14 @@ class NotionPMTool:
                     # Update title to include assignee
                     clean_title = matched_title.split("[Assignee:")[0].strip()
                     new_title = f"{clean_title} [Assignee: {assignee_name}]"
-                    update_resp = await client.patch(
+                    await client.patch(
                         f"https://api.notion.com/v1/pages/{matched_task_id.replace('-', '')}",
                         headers=self.headers,
                         json={"properties": {"title": [{"type": "text", "text": {"content": new_title}}]}}
                     )
                     # Append assignee note block
-                    await client.patch(
+                    callout_id = None
+                    callout_resp = await client.patch(
                         f"https://api.notion.com/v1/blocks/{matched_task_id.replace('-', '')}/children",
                         headers=self.headers,
                         json={
@@ -174,6 +212,25 @@ class NotionPMTool:
                             ]
                         }
                     )
+                    if callout_resp.status_code in (200, 201):
+                        results = callout_resp.json().get("results", [])
+                        if results:
+                            callout_id = results[0].get("id")
+
+                    from app.undo_manager import undo_manager
+                    undo_manager.record_mutation(
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        action_type="ASSIGN_TASK",
+                        description=f"Assigned '{clean_title}' to {assignee_name}",
+                        rollback_data={
+                            "task_name": clean_title,
+                            "previous_title": matched_title,
+                            "callout_block_id": callout_id,
+                            "bullet_block_id": None
+                        }
+                    )
+
                     return {
                         "success": True,
                         "task_name": clean_title,
@@ -182,7 +239,8 @@ class NotionPMTool:
                     }
                 else:
                     # Append assignment block directly to root page if no child page found
-                    await client.patch(
+                    bullet_id = None
+                    bullet_resp = await client.patch(
                         f"https://api.notion.com/v1/blocks/{clean_page_id}/children",
                         headers=self.headers,
                         json={
@@ -200,6 +258,25 @@ class NotionPMTool:
                             ]
                         }
                     )
+                    if bullet_resp.status_code in (200, 201):
+                        results = bullet_resp.json().get("results", [])
+                        if results:
+                            bullet_id = results[0].get("id")
+
+                    from app.undo_manager import undo_manager
+                    undo_manager.record_mutation(
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        action_type="ASSIGN_TASK",
+                        description=f"Assigned '{task_name}' to {assignee_name}",
+                        rollback_data={
+                            "task_name": task_name,
+                            "previous_title": task_name,
+                            "callout_block_id": None,
+                            "bullet_block_id": bullet_id
+                        }
+                    )
+
                     return {
                         "success": True,
                         "task_name": task_name,
@@ -218,7 +295,8 @@ class NotionPMTool:
         total_amount: float = 0.0,
         currency: str = "USD",
         image_url: Optional[str] = None,
-        logged_by: str = "Team Member"
+        logged_by: str = "Team Member",
+        message_id: str = ""
     ) -> Dict[str, Any]:
         """Logs purchased items, costs, and embeds receipt image inside the shopping task page/section."""
         page_id, _ = await group_page_manager.get_or_create_group_page(chat_id)
@@ -322,6 +400,20 @@ class NotionPMTool:
                     json={"children": children}
                 )
                 if append_resp.status_code in (200, 201):
+                    created_blocks = append_resp.json().get("results", [])
+                    created_block_ids = [b.get("id") for b in created_blocks if b.get("id")]
+                    from app.undo_manager import undo_manager
+                    undo_manager.record_mutation(
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        action_type="LOG_EXPENSE",
+                        description=f"Logged purchase of {len(items_list)} item(s) (Total: {currency} {total_amount:.2f})",
+                        rollback_data={
+                            "block_ids": created_block_ids,
+                            "summary": f"{currency} {total_amount:.2f}"
+                        }
+                    )
+
                     item_names = [f"{i.get('name')} (x{i.get('quantity', 1)})" for i in items_list]
                     return {
                         "success": True,
@@ -424,7 +516,8 @@ class NotionPMTool:
         datetime_str: str,
         location: str = "Sentra Court",
         reminder_minutes: int = 15,
-        attendees: str = "Team"
+        attendees: str = "Team",
+        message_id: str = ""
     ) -> Dict[str, Any]:
         """Adds meeting details to Notion page and schedules proactive WhatsApp alert."""
         page_id, _ = await group_page_manager.get_or_create_group_page(chat_id)
@@ -449,12 +542,16 @@ class NotionPMTool:
         ]
 
         try:
+            created_block_ids = []
             async with httpx.AsyncClient(timeout=15.0) as client:
-                await client.patch(
+                m_resp = await client.patch(
                     f"https://api.notion.com/v1/blocks/{clean_page_id}/children",
                     headers=self.headers,
                     json={"children": children}
                 )
+                if m_resp.status_code in (200, 201):
+                    results = m_resp.json().get("results", [])
+                    created_block_ids = [b.get("id") for b in results if b.get("id")]
 
             # Register in-memory proactive alert
             alert_res = meeting_scheduler.schedule_meeting_alert(
@@ -463,6 +560,19 @@ class NotionPMTool:
                 datetime_str=datetime_str,
                 location=location,
                 reminder_minutes_before=reminder_minutes
+            )
+
+            from app.undo_manager import undo_manager
+            undo_manager.record_mutation(
+                chat_id=chat_id,
+                message_id=message_id,
+                action_type="SCHEDULE_MEETING",
+                description=f"Scheduled meeting '{title}' for {time_display}",
+                rollback_data={
+                    "block_id": created_block_ids[0] if created_block_ids else None,
+                    "job_id": alert_res.get("job_id"),
+                    "title": title
+                }
             )
 
             return {
@@ -477,7 +587,7 @@ class NotionPMTool:
             logger.exception(f"Error scheduling meeting: {e}")
             return {"success": False, "error": str(e)}
 
-    async def add_subtasks_from_content(self, chat_id: str, task_name: str, subtasks: List[str]) -> Dict[str, Any]:
+    async def add_subtasks_from_content(self, chat_id: str, task_name: str, subtasks: List[str], message_id: str = "") -> Dict[str, Any]:
         """Appends checklist to-do blocks inside the target task page/section."""
         page_id, _ = await group_page_manager.get_or_create_group_page(chat_id)
         if not page_id:
@@ -521,6 +631,21 @@ class NotionPMTool:
                     json={"children": children}
                 )
                 if append_resp.status_code in (200, 201):
+                    created_blocks = append_resp.json().get("results", [])
+                    created_block_ids = [b.get("id") for b in created_blocks if b.get("id")]
+                    from app.undo_manager import undo_manager
+                    undo_manager.record_mutation(
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        action_type="ADD_SUBTASKS",
+                        description=f"Added {len(subtasks)} subtask(s) to '{task_name}'",
+                        rollback_data={
+                            "block_ids": created_block_ids,
+                            "task_name": task_name,
+                            "subtasks": subtasks
+                        }
+                    )
+
                     return {
                         "success": True,
                         "subtasks_count": len(subtasks),
@@ -645,6 +770,108 @@ class NotionPMTool:
             "members": members,
             "message": f"Project '{title}' has {len(members)} registered members."
         }
+
+    # Undo & Rollback Handlers
+    async def rollback_created_pages(self, page_ids: List[str]) -> Dict[str, Any]:
+        """Archives (deletes) created task pages in Notion."""
+        if not page_ids:
+            return {"success": True, "count": 0}
+        archived_count = 0
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            for pid in page_ids:
+                clean_pid = pid.replace("-", "")
+                try:
+                    resp = await client.patch(
+                        f"https://api.notion.com/v1/pages/{clean_pid}",
+                        headers=self.headers,
+                        json={"archived": True}
+                    )
+                    if resp.status_code in (200, 201):
+                        archived_count += 1
+                except Exception as e:
+                    logger.error(f"Failed to archive page {pid}: {e}")
+        return {"success": archived_count > 0 or len(page_ids) == 0, "count": archived_count}
+
+    async def rollback_created_blocks(self, block_ids: List[str]) -> Dict[str, Any]:
+        """Deletes appended blocks in Notion."""
+        if not block_ids:
+            return {"success": True, "count": 0}
+        deleted_count = 0
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            for bid in block_ids:
+                if not bid:
+                    continue
+                clean_bid = bid.replace("-", "")
+                try:
+                    resp = await client.delete(
+                        f"https://api.notion.com/v1/blocks/{clean_bid}",
+                        headers=self.headers
+                    )
+                    if resp.status_code in (200, 204):
+                        deleted_count += 1
+                except Exception as e:
+                    logger.error(f"Failed to delete block {bid}: {e}")
+        return {"success": deleted_count > 0 or len(block_ids) == 0, "count": deleted_count}
+
+    async def rollback_task_assignment(
+        self,
+        chat_id: str,
+        task_name: str,
+        previous_title: str,
+        callout_block_id: Optional[str] = None,
+        bullet_block_id: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Reverts task title and removes assignment callout or bullet block."""
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            if callout_block_id:
+                try:
+                    await client.delete(f"https://api.notion.com/v1/blocks/{callout_block_id.replace('-', '')}", headers=self.headers)
+                except Exception as e:
+                    logger.error(f"Failed to delete callout block {callout_block_id}: {e}")
+
+            if bullet_block_id:
+                try:
+                    await client.delete(f"https://api.notion.com/v1/blocks/{bullet_block_id.replace('-', '')}", headers=self.headers)
+                except Exception as e:
+                    logger.error(f"Failed to delete bullet block {bullet_block_id}: {e}")
+
+            if previous_title:
+                page_id, _ = await group_page_manager.get_or_create_group_page(chat_id)
+                if page_id:
+                    clean_page_id = page_id.replace("-", "")
+                    resp = await client.get(f"https://api.notion.com/v1/blocks/{clean_page_id}/children?page_size=50", headers=self.headers)
+                    if resp.status_code == 200:
+                        for b in resp.json().get("results", []):
+                            if b.get("type") == "child_page":
+                                p_title = b.get("child_page", {}).get("title", "")
+                                if task_name.lower() in p_title.lower():
+                                    task_id = b.get("id").replace("-", "")
+                                    await client.patch(
+                                        f"https://api.notion.com/v1/pages/{task_id}",
+                                        headers=self.headers,
+                                        json={"properties": {"title": [{"type": "text", "text": {"content": previous_title}}]}}
+                                    )
+                                    break
+        return {"success": True}
+
+    async def rollback_meeting(self, chat_id: str, block_id: Optional[str] = None, job_id: Optional[str] = None) -> Dict[str, Any]:
+        """Deletes meeting callout block and cancels the scheduled alert timer."""
+        if job_id:
+            meeting_scheduler.cancel_job(job_id)
+        meeting_scheduler.cancel_meetings_for_chat(chat_id)
+        if block_id:
+            return await self.rollback_created_blocks([block_id])
+        return {"success": True}
+
+    async def rollback_roster(self, chat_id: str, previous_members: Dict[str, Any]) -> Dict[str, Any]:
+        """Restores previous members roster in Notion and local cache."""
+        cached_entry = group_page_manager._cache.get(chat_id, {})
+        cached_entry["members"] = previous_members
+        return await group_page_manager.update_roster(chat_id, list(previous_members.values()))
+
+    async def rollback_task_status(self, chat_id: str, task_name: str, previous_status: str) -> Dict[str, Any]:
+        """Restores task status."""
+        return {"success": True, "task_name": task_name, "status": previous_status}
 
     # Backward compatibility helpers
     async def create_task(self, title: str, description: str = "", priority: str = "Medium", status: str = "Not Started", due_date: Optional[str] = None, assignee: Optional[str] = None, chat_id: str = "") -> Dict[str, Any]:

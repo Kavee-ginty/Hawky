@@ -5,12 +5,13 @@ from collections import deque
 from fastapi import FastAPI, Request, BackgroundTasks, HTTPException
 from fastapi.responses import JSONResponse, HTMLResponse
 from app.config import settings
-from app.safety import is_bot_mentioned, extract_prompt, deduplicator, rate_limiter
+from app.safety import is_bot_mentioned, extract_prompt, extract_quoted_info, deduplicator, rate_limiter
 from app.memory import group_memory
 from app.page_manager import group_page_manager
 from app.waha_client import waha_client
 from app.notion_tool import notion_tool
 from app.agent import agent
+from app.undo_manager import undo_manager
 from app.scheduler import meeting_scheduler
 
 logging.basicConfig(
@@ -49,7 +50,7 @@ async def process_whatsapp_message(payload: dict):
     }
     chat_id = ""
     try:
-        data = payload.get("data") or payload
+        data = payload.get("payload") or payload.get("data") or payload
         event_type = payload.get("event") or "message"
 
         if "message" not in event_type:
@@ -58,7 +59,7 @@ async def process_whatsapp_message(payload: dict):
         message_id = data.get("id") or data.get("_data", {}).get("id", {}).get("_serialized", "")
         chat_id = data.get("from") or data.get("chatId") or ""
         author_jid = data.get("author") or data.get("participant") or data.get("from") or ""
-        raw_notify_name = data.get("_data", {}).get("notifyName") or data.get("notifyName") or "Team Member"
+        raw_notify_name = data.get("_data", {}).get("notifyName") or data.get("notifyName") or data.get("pushName") or "Team Member"
         body = data.get("body") or data.get("text") or data.get("caption") or ""
         has_media = bool(data.get("hasMedia", False) or data.get("media") or data.get("mediaUrl"))
         media_url = (
@@ -110,10 +111,12 @@ async def process_whatsapp_message(payload: dict):
         logger.info(f"⚡ Processing prompt from {sender_name} in {chat_id}: '{body}'")
         log_entry["action"] = "Executing LLM Agent with Notion Page tools..."
 
-        # 6. Extract prompt
+        # 6. Extract prompt and quoted message info
         cleaned_prompt = extract_prompt(body, settings.BOT_PHONE_NUMBER)
         if not cleaned_prompt and not has_media:
             cleaned_prompt = "Hello, what can you help me with?"
+
+        quoted_info = extract_quoted_info(payload)
 
         # 7. Emulate human typing indicator (with short delay for natural human feel)
         await waha_client.start_typing(chat_id)
@@ -128,7 +131,10 @@ async def process_whatsapp_message(payload: dict):
             context_history=context_history,
             attached_media_url=media_url,
             chat_id=chat_id,
-            sender_name=sender_name
+            sender_name=sender_name,
+            message_id=message_id,
+            author_jid=author_jid,
+            quoted_info=quoted_info,
         )
 
         log_entry["reply"] = reply_text
@@ -138,7 +144,11 @@ async def process_whatsapp_message(payload: dict):
 
         # 10. Stop typing and send reply
         await waha_client.stop_typing(chat_id)
-        await waha_client.send_text(chat_id, reply_text, reply_to=message_id)
+        send_resp = await waha_client.send_text(chat_id, reply_text, reply_to=message_id)
+        if isinstance(send_resp, dict) and send_resp.get("id"):
+            bot_reply_id = send_resp.get("id")
+            undo_manager.bind_reply_id(chat_id, bot_reply_id, message_id)
+
         logger.info(f"✅ Successfully replied to {chat_id} (Intent: {intent_res.intent.value})")
 
     except Exception as e:
