@@ -1,0 +1,137 @@
+import time
+import re
+from typing import Dict, List, Optional
+from collections import OrderedDict
+import logging
+
+logger = logging.getLogger(__name__)
+
+
+class MessageDeduplicator:
+    """In-memory LRU + TTL cache to deduplicate webhook events and prevent double execution."""
+    def __init__(self, max_size: int = 1000, ttl_seconds: int = 600):
+        self.max_size = max_size
+        self.ttl_seconds = ttl_seconds
+        self._cache: OrderedDict[str, float] = OrderedDict()
+
+    def is_duplicate(self, message_id: str) -> bool:
+        if not message_id:
+            return False
+        now = time.time()
+        self._cleanup(now)
+        if message_id in self._cache:
+            return True
+        self._cache[message_id] = now
+        if len(self._cache) > self.max_size:
+            self._cache.popitem(last=False)
+        return False
+
+    def _cleanup(self, now: float) -> None:
+        while self._cache:
+            first_key, first_time = next(iter(self._cache.items()))
+            if now - first_time > self.ttl_seconds:
+                self._cache.pop(first_key)
+            else:
+                break
+
+
+class RateLimiter:
+    """Sliding-window rate limiter per chat/group to protect the WhatsApp account."""
+    def __init__(self, max_calls: int = 6, period_seconds: int = 60):
+        self.max_calls = max_calls
+        self.period_seconds = period_seconds
+        self._history: Dict[str, List[float]] = {}
+
+    def is_rate_limited(self, chat_id: str) -> bool:
+        now = time.time()
+        timestamps = self._history.get(chat_id, [])
+        # Filter out timestamps older than window
+        timestamps = [t for t in timestamps if now - t < self.period_seconds]
+        if len(timestamps) >= self.max_calls:
+            self._history[chat_id] = timestamps
+            return True
+        timestamps.append(now)
+        self._history[chat_id] = timestamps
+        return False
+
+
+deduplicator = MessageDeduplicator()
+rate_limiter = RateLimiter()
+
+
+def is_bot_mentioned(payload: dict, bot_phone_number: str) -> bool:
+    """
+    Determines if the bot is explicitly targeted in a WhatsApp message.
+    Supports both standard phone number mentions and WhatsApp LID (Linked ID) mentions.
+    """
+    data = payload.get("data") or payload
+    from_me = data.get("fromMe", False)
+
+    from app.config import settings
+
+    clean_param = bot_phone_number.strip().replace("+", "").replace(" ", "").replace("-", "") if bot_phone_number else ""
+    if clean_param.endswith("@c.us"):
+        clean_param = clean_param.replace("@c.us", "")
+
+    bot_ids = {settings.clean_bot_id, settings.clean_bot_lid, clean_param}
+    # Also collect any dynamic IDs passed from bridge
+    if payload.get("botLid"):
+        bot_ids.add(str(payload.get("botLid")).split("@")[0].split(":")[0])
+    if payload.get("botJid"):
+        bot_ids.add(str(payload.get("botJid")).split("@")[0].split(":")[0])
+
+    bot_ids.discard("")
+
+    body = data.get("body") or data.get("text") or data.get("caption") or ""
+    mentioned_list = data.get("mentionedJidList") or data.get("_data", {}).get("mentionedJidList") or []
+    quoted_participant = str(
+        data.get("quotedMsg", {}).get("participant")
+        or data.get("_data", {}).get("quotedParticipant")
+        or ""
+    )
+
+    # 1. Check text body for @<id>
+    has_text_mention = any(f"@{bid}" in body for bid in bot_ids)
+    if "@bot" in body.lower() or "@hawky" in body.lower():
+        has_text_mention = True
+
+    # 2. Check mentioned JID list (e.g. ['REDACTED@lid', 'REDACTED@s.whatsapp.net'])
+    has_jid_mention = any(
+        any(bid in str(jid) for bid in bot_ids)
+        for jid in mentioned_list
+    )
+
+    # 3. Check quote participant
+    has_quote_mention = any(bid in quoted_participant for bid in bot_ids)
+
+    is_mentioned = has_text_mention or has_jid_mention or has_quote_mention
+
+    # If message was sent from the bot's own device, only reply if explicitly tagged with @mention
+    if from_me:
+        return is_mentioned
+
+    # Check if direct 1-on-1 message (not a group)
+    chat_id = data.get("from") or data.get("chatId") or ""
+    if chat_id and not chat_id.endswith("@g.us"):
+        return True
+
+    return is_mentioned
+
+
+def extract_prompt(raw_text: str, bot_phone_number: str) -> str:
+    """Strips the @mention tags (phone number, LID, @bot, @hawky) from the message."""
+    if not raw_text:
+        return ""
+    from app.config import settings
+
+    bot_ids = {settings.clean_bot_id, settings.clean_bot_lid}
+    bot_ids.discard("")
+
+    cleaned = raw_text
+    for bid in bot_ids:
+        cleaned = re.sub(rf"@{bid}(?:@[\w\.]+)?", "", cleaned, flags=re.IGNORECASE)
+
+    cleaned = re.sub(r"@bot\b|@hawky\b", "", cleaned, flags=re.IGNORECASE)
+    # Also strip any leading mention pattern like @1234567890 if at start
+    cleaned = re.sub(r"^@\d+\s*", "", cleaned.strip())
+    return cleaned.strip()

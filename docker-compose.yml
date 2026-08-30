@@ -1,0 +1,46 @@
+﻿version: '3.8'
+
+services:
+  # 1. WhatsApp Gateway (WAHA - WhatsApp HTTP API)
+  waha:
+    image: devlikeapro/waha:latest
+    container_name: hawky_waha
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      - WAHA_ZIP_LOGS=true
+      - WAHA_PRINT_QR=true
+      - WAHA_DASHBOARD_ENABLED=true
+      - WAHA_DASHBOARD_USERNAME=${WAHA_DASHBOARD_USERNAME:?Required}
+      - WAHA_DASHBOARD_PASSWORD=${WAHA_DASHBOARD_PASSWORD:?Required}
+      # Automatically forward all group/chat events to the agent webhook
+      - WAHA_WEBHOOK_URL=http://app:8000/webhook
+      - WAHA_WEBHOOK_EVENTS=message,message.any
+    volumes:
+      - waha_sessions:/app/.sessions
+    networks:
+      - hawky_net
+
+  # 2. Project Management LLM Agent Backend
+  app:
+    build: .
+    container_name: hawky_agent
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    environment:
+      - WAHA_BASE_URL=http://waha:3000
+    depends_on:
+      - waha
+    networks:
+      - hawky_net
+
+volumes:
+  waha_sessions:
+
+networks:
+  hawky_net:
+    driver: bridge
