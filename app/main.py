@@ -5,7 +5,16 @@ from collections import deque
 from fastapi import FastAPI, Request, BackgroundTasks, HTTPException
 from fastapi.responses import JSONResponse, HTMLResponse
 from app.config import settings
-from app.safety import is_bot_mentioned, extract_prompt, extract_quoted_info, deduplicator, rate_limiter, is_message_stale
+from app.safety import (
+    is_bot_mentioned,
+    extract_prompt,
+    extract_quoted_info,
+    deduplicator,
+    rate_limiter,
+    is_message_stale,
+    is_sticker_message,
+    is_ignored_message_type,
+)
 from app.memory import group_memory
 from app.page_manager import group_page_manager
 from app.waha_client import waha_client
@@ -58,6 +67,11 @@ async def process_whatsapp_message(payload: dict):
 
         message_id = data.get("id") or data.get("_data", {}).get("id", {}).get("_serialized", "")
         chat_id = data.get("from") or data.get("chatId") or ""
+        
+        # Drop WhatsApp Status (Stories) and Broadcast feeds early
+        if not chat_id or chat_id == "status@broadcast" or chat_id.endswith("@broadcast"):
+            return
+
         author_jid = data.get("author") or data.get("participant") or data.get("from") or ""
         raw_notify_name = data.get("_data", {}).get("notifyName") or data.get("notifyName") or data.get("pushName") or "Team Member"
         body = data.get("body") or data.get("text") or data.get("caption") or ""
@@ -70,6 +84,13 @@ async def process_whatsapp_message(payload: dict):
             or (data.get("file", {}) or {}).get("url")
         )
         from_me = data.get("fromMe", False)
+
+        # Drop Stickers, Reactions, Polls, and Non-Actionable system events early
+        if is_ignored_message_type(payload):
+            log_entry["action"] = "Ignored (Sticker / Reaction / System Event)"
+            RECENT_LOGS.appendleft(log_entry)
+            logger.info(f"⏩ Dropped sticker/ignored message {message_id} from {raw_notify_name}")
+            return
 
         # 1. Author Name & Role Resolution via in-memory Roster
         sender_name, sender_role = group_page_manager.resolve_sender_name(
@@ -96,10 +117,17 @@ async def process_whatsapp_message(payload: dict):
             RECENT_LOGS.appendleft(log_entry)
             return
 
+        # Drop empty messages without media
+        if not body.strip() and not has_media:
+            log_entry["action"] = "Ignored (Empty message body without media)"
+            RECENT_LOGS.appendleft(log_entry)
+            logger.debug(f"⏩ Dropped empty message {message_id} from {sender_name}")
+            return
+
         # 4. Always record in rolling group memory
         group_memory.append(chat_id, sender_name, body, has_media=has_media)
 
-        # 4. Mention / Direct Target Gate
+        # 5. Mention / Direct Target Gate
         mentioned = is_bot_mentioned(payload, settings.BOT_PHONE_NUMBER)
         log_entry["is_mentioned"] = mentioned
 
@@ -109,7 +137,7 @@ async def process_whatsapp_message(payload: dict):
             logger.debug("Bot was not mentioned in message. Skipping agent processing.")
             return
 
-        # 5. Anti-Ban Rate Limiter Gate
+        # 6. Anti-Ban Rate Limiter Gate
         if rate_limiter.is_rate_limited(chat_id):
             log_entry["action"] = "Blocked (Rate limit exceeded)"
             RECENT_LOGS.appendleft(log_entry)
@@ -119,10 +147,15 @@ async def process_whatsapp_message(payload: dict):
         logger.info(f"⚡ Processing prompt from {sender_name} in {chat_id}: '{body}'")
         log_entry["action"] = "Executing LLM Agent with Notion Page tools..."
 
-        # 6. Extract prompt and quoted message info
+        # 7. Extract prompt and quoted message info
         cleaned_prompt = extract_prompt(body, settings.BOT_PHONE_NUMBER)
         if not cleaned_prompt and not has_media:
-            cleaned_prompt = "Hello, what can you help me with?"
+            if "@hawky" in body.lower() or "@bot" in body.lower() or any(f"@{bid}" in body.lower() for bid in (settings.clean_bot_id, settings.clean_bot_lid) if bid):
+                cleaned_prompt = "Hello, what can you help me with?"
+            else:
+                log_entry["action"] = "Ignored (No actionable prompt or media)"
+                RECENT_LOGS.appendleft(log_entry)
+                return
 
         quoted_info = extract_quoted_info(payload)
 

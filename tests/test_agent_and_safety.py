@@ -1,4 +1,4 @@
-﻿import unittest
+import unittest
 from app.safety import is_bot_mentioned, extract_prompt, MessageDeduplicator, RateLimiter
 from app.memory import GroupMemory
 from app.agent import TOOLS_DEFINITIONS
@@ -44,6 +44,17 @@ class TestAgentAndSafety(unittest.TestCase):
         }
         self.assertTrue(is_bot_mentioned(payload_dm, bot_number))
 
+        # 4. WhatsApp Status / Story (status@broadcast) - must be IGNORED
+        payload_status = {
+            "event": "message",
+            "data": {
+                "from": "status@broadcast",
+                "fromMe": False,
+                "body": "Check out my new status!"
+            }
+        }
+        self.assertFalse(is_bot_mentioned(payload_status, bot_number))
+
     def test_extract_prompt(self):
         bot_number = "1234567890"
         raw_text = "@1234567890 create task: Fix header padding"
@@ -51,10 +62,18 @@ class TestAgentAndSafety(unittest.TestCase):
         self.assertEqual(clean, "create task: Fix header padding")
 
     def test_deduplicator(self):
-        dedup = MessageDeduplicator(max_size=10, ttl_seconds=60)
-        self.assertFalse(dedup.is_duplicate("msg_001"))
-        self.assertTrue(dedup.is_duplicate("msg_001"))
-        self.assertFalse(dedup.is_duplicate("msg_002"))
+        import tempfile
+        with tempfile.NamedTemporaryFile(delete=False) as tf:
+            temp_cache = tf.name
+        try:
+            dedup = MessageDeduplicator(max_size=10, ttl_seconds=60, cache_file=temp_cache)
+            self.assertFalse(dedup.is_duplicate("test_msg_001"))
+            self.assertTrue(dedup.is_duplicate("test_msg_001"))
+            self.assertFalse(dedup.is_duplicate("test_msg_002"))
+        finally:
+            import os
+            if os.path.exists(temp_cache):
+                os.remove(temp_cache)
 
     def test_rate_limiter(self):
         limiter = RateLimiter(max_calls=3, period_seconds=60)
@@ -85,6 +104,63 @@ class TestAgentAndSafety(unittest.TestCase):
         self.assertIn("update_task_status", tool_names)
         self.assertIn("log_progress", tool_names)
         self.assertIn("get_project_summary", tool_names)
+
+
+    def test_sticker_and_non_actionable_detection(self):
+        from app.safety import is_sticker_message, is_ignored_message_type
+        bot_number = "1234567890"
+
+        # 1. Sticker message with isSticker flag
+        payload_sticker1 = {
+            "event": "message",
+            "data": {
+                "from": "9876543210@c.us",
+                "isSticker": True,
+                "body": ""
+            }
+        }
+        self.assertTrue(is_sticker_message(payload_sticker1))
+        self.assertTrue(is_ignored_message_type(payload_sticker1))
+        self.assertFalse(is_bot_mentioned(payload_sticker1, bot_number))
+
+        # 2. Sticker message with webp mimetype
+        payload_sticker2 = {
+            "event": "message",
+            "data": {
+                "from": "9876543210@c.us",
+                "mimetype": "image/webp",
+                "body": ""
+            }
+        }
+        self.assertTrue(is_sticker_message(payload_sticker2))
+        self.assertTrue(is_ignored_message_type(payload_sticker2))
+        self.assertFalse(is_bot_mentioned(payload_sticker2, bot_number))
+
+        # 3. Sticker message with type=sticker
+        payload_sticker3 = {
+            "event": "message",
+            "data": {
+                "from": "9876543210@c.us",
+                "type": "sticker",
+                "body": ""
+            }
+        }
+        self.assertTrue(is_sticker_message(payload_sticker3))
+        self.assertTrue(is_ignored_message_type(payload_sticker3))
+        self.assertFalse(is_bot_mentioned(payload_sticker3, bot_number))
+
+        # 4. Reaction message
+        payload_reaction = {
+            "event": "message",
+            "data": {
+                "from": "9876543210@c.us",
+                "type": "reaction",
+                "body": ""
+            }
+        }
+        self.assertFalse(is_sticker_message(payload_reaction))
+        self.assertTrue(is_ignored_message_type(payload_reaction))
+        self.assertFalse(is_bot_mentioned(payload_reaction, bot_number))
 
 
 if __name__ == "__main__":

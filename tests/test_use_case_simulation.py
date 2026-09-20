@@ -262,7 +262,8 @@ class TestUseCaseSimulation(unittest.IsolatedAsyncioTestCase):
             res = await notion_tool.query_member_tasks(self.chat_id, "Makila")
             self.assertTrue(res["success"])
             self.assertEqual(res["count"], 1)
-            self.assertEqual(res["tasks"][0]["title"], "💻 Software Development [Assignee: Makila]")
+            self.assertEqual(res["tasks"][0]["title"], "💻 Software Development")
+            self.assertEqual(res["tasks"][0]["full_title"], "💻 Software Development [Assignee: Makila]")
             self.assertEqual(len(res["tasks"][0]["subtasks"]), 2)
 
 

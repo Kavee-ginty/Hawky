@@ -107,12 +107,80 @@ def is_message_stale(timestamp: Optional[Any], max_age_seconds: int = 120) -> bo
         return False
 
 
+def is_sticker_message(payload: dict) -> bool:
+    """Detects if incoming payload is a WhatsApp sticker message."""
+    data = payload.get("payload") or payload.get("data") or payload
+    if not isinstance(data, dict):
+        return False
+
+    if data.get("isSticker") or payload.get("isSticker"):
+        return True
+
+    msg_type = str(
+        data.get("type")
+        or data.get("_data", {}).get("type")
+        or payload.get("type")
+        or data.get("mediaType")
+        or ""
+    ).lower()
+
+    if msg_type in ("sticker", "stickermessage", "image/webp"):
+        return True
+
+    mimetype = str(
+        data.get("mimetype")
+        or data.get("_data", {}).get("mimetype")
+        or (data.get("media", {}) if isinstance(data.get("media"), dict) else {}).get("mimetype")
+        or ""
+    ).lower()
+
+    if "webp" in mimetype or "sticker" in mimetype:
+        return True
+
+    if data.get("sticker") or data.get("stickerMessage") or data.get("_data", {}).get("sticker"):
+        return True
+
+    return False
+
+
+def is_ignored_message_type(payload: dict) -> bool:
+    """Detects if message is a sticker, reaction, poll, or system protocol message that should not trigger replies."""
+    if is_sticker_message(payload):
+        return True
+
+    data = payload.get("payload") or payload.get("data") or payload
+    if not isinstance(data, dict):
+        return False
+
+    event = str(payload.get("event") or "").lower()
+    if any(k in event for k in ("reaction", "poll", "call", "presence", "ack")):
+        return True
+
+    msg_type = str(
+        data.get("type")
+        or data.get("_data", {}).get("type")
+        or payload.get("type")
+        or ""
+    ).lower()
+
+    if msg_type in ("reaction", "reactionmessage", "poll", "poll_creation", "poll_update", "protocol", "call_log"):
+        return True
+
+    if data.get("reaction") or data.get("reactionMessage") or data.get("pollCreationMessage") or data.get("protocolMessage"):
+        return True
+
+    return False
+
+
 def is_bot_mentioned(payload: dict, bot_phone_number: str) -> bool:
     """
     Determines if the bot is explicitly targeted in a WhatsApp message.
     Supports phone number mentions, LID mentions, natural name references ('hawky'),
     and media messages containing expense/task keywords.
     """
+    if is_ignored_message_type(payload):
+        return False
+
     data = payload.get("payload") or payload.get("data") or payload
     from_me = data.get("fromMe", False)
 
@@ -166,13 +234,18 @@ def is_bot_mentioned(payload: dict, bot_phone_number: str) -> bool:
 
     is_mentioned = has_text_mention or has_jid_mention or has_quote_mention
 
-    # If message was sent from the bot's own device, only reply if explicitly tagged with @mention or greeting
+    # Check if message is from the bot itself
     if from_me:
         return is_mentioned and ("@hawky" in body or "@bot" in body or has_greeting or any(f"@{bid}" in body for bid in bot_ids))
 
-    # Check if direct 1-on-1 message (not a group)
     chat_id = data.get("from") or data.get("chatId") or ""
-    if chat_id and not chat_id.endswith("@g.us"):
+
+    # Ignore WhatsApp Status / Stories and Broadcast lists
+    if not chat_id or chat_id == "status@broadcast" or chat_id.endswith("@broadcast"):
+        return False
+
+    # Check if direct 1-on-1 message (ends with @c.us or @s.whatsapp.net)
+    if chat_id.endswith("@c.us") or chat_id.endswith("@s.whatsapp.net"):
         return True
 
     return is_mentioned

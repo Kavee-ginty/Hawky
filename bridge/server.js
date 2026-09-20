@@ -76,6 +76,16 @@ async function startWhatsApp() {
         }
     });
 
+function getActualMessage(message) {
+    if (!message) return null;
+    if (message.ephemeralMessage?.message) return getActualMessage(message.ephemeralMessage.message);
+    if (message.viewOnceMessage?.message) return getActualMessage(message.viewOnceMessage.message);
+    if (message.viewOnceMessageV2?.message) return getActualMessage(message.viewOnceMessageV2.message);
+    if (message.viewOnceMessageV2Extension?.message) return getActualMessage(message.viewOnceMessageV2Extension.message);
+    if (message.documentWithCaptionMessage?.message) return getActualMessage(message.documentWithCaptionMessage.message);
+    return message;
+}
+
 const bridgeStartTime = Math.floor(Date.now() / 1000);
 
     // Handle Incoming Messages & Forward to Agent Webhook
@@ -83,7 +93,36 @@ const bridgeStartTime = Math.floor(Date.now() / 1000);
         for (const msg of messages) {
             if (!msg.message) continue;
 
+            const actualMsg = getActualMessage(msg.message);
+            if (!actualMsg) continue;
+
             const messageId = msg.key.id;
+            const from = msg.key.remoteJid;
+            const fromMe = msg.key.fromMe;
+            const participant = msg.key.participant || msg.participant || from;
+            const pushName = msg.pushName || (fromMe ? 'Me' : 'User');
+
+            // 1. Skip Stickers completely (Do not process or reply to stickers)
+            const isSticker = Boolean(actualMsg.stickerMessage);
+            if (isSticker) {
+                console.log(`⏩ [Skipping Sticker Message] ID: ${messageId} from ${pushName} (${from})`);
+                continue;
+            }
+
+            // 2. Skip Reactions, Polls, and Protocol system messages
+            const isReaction = Boolean(actualMsg.reactionMessage);
+            const isPoll = Boolean(
+                actualMsg.pollCreationMessage ||
+                actualMsg.pollCreationMessageV2 ||
+                actualMsg.pollCreationMessageV3 ||
+                actualMsg.pollUpdateMessage
+            );
+            const isProtocol = Boolean(actualMsg.protocolMessage);
+
+            if (isReaction || isPoll || isProtocol) {
+                console.log(`⏩ [Skipping Non-Actionable Event] ID: ${messageId} | Type: ${isReaction ? 'reaction' : isPoll ? 'poll' : 'protocol'}`);
+                continue;
+            }
 
             // Extract timestamp & filter out historical messages synced on startup/reconnection
             const rawTimestamp = msg.messageTimestamp;
@@ -96,28 +135,30 @@ const bridgeStartTime = Math.floor(Date.now() / 1000);
                 continue;
             }
 
-            const from = msg.key.remoteJid;
-            const fromMe = msg.key.fromMe;
-            const participant = msg.key.participant || msg.participant || from;
-            const pushName = msg.pushName || (fromMe ? 'Me' : 'User');
-
             // Extract text body
             const body =
-                msg.message.conversation ||
-                msg.message.extendedTextMessage?.text ||
-                msg.message.imageMessage?.caption ||
-                msg.message.documentMessage?.caption ||
+                actualMsg.conversation ||
+                actualMsg.extendedTextMessage?.text ||
+                actualMsg.imageMessage?.caption ||
+                actualMsg.documentMessage?.caption ||
                 '';
 
+            // Extract context info across message types
+            const contextInfo =
+                actualMsg.extendedTextMessage?.contextInfo ||
+                actualMsg.imageMessage?.contextInfo ||
+                actualMsg.documentMessage?.contextInfo ||
+                actualMsg.videoMessage?.contextInfo ||
+                {};
+
             // Extract mentioned JIDs
-            const mentionedJidList =
-                msg.message.extendedTextMessage?.contextInfo?.mentionedJid || [];
+            const mentionedJidList = contextInfo.mentionedJid || [];
 
             // Extract quoted message
-            const quotedMsg = msg.message.extendedTextMessage?.contextInfo?.quotedMessage;
-            const quotedParticipant = msg.message.extendedTextMessage?.contextInfo?.participant;
+            const quotedMsg = contextInfo.quotedMessage;
+            const quotedParticipant = contextInfo.participant;
 
-            const hasMedia = Boolean(msg.message.imageMessage || msg.message.documentMessage);
+            const hasMedia = Boolean(actualMsg.imageMessage || actualMsg.documentMessage);
 
             console.log(`\n📩 [WhatsApp Event] From: ${pushName} (${from}) | Text: "${body}" | Mentions: [${mentionedJidList.join(', ')}]`);
 
