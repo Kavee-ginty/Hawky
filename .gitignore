@@ -43,3 +43,11 @@ Thumbs.db
 
 # graphify folder
 graphify-out/
+
+# Keep private keys and local WhatsApp sessions out of source and build contexts
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa
+id_ed25519

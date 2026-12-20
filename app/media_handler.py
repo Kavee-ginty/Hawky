@@ -24,10 +24,13 @@ class MediaHandler:
             url = f"{settings.WAHA_BASE_URL.rstrip('/')}{media_url}"
 
         headers = {}
-        if settings.WAHA_API_KEY:
-            headers["X-Api-Key"] = settings.WAHA_API_KEY
-
         try:
+            gateway = httpx.URL(settings.WAHA_BASE_URL)
+            target = httpx.URL(url)
+            if (settings.WAHA_API_KEY and target.scheme == gateway.scheme
+                    and target.host == gateway.host and target.port == gateway.port):
+                headers["X-Api-Key"] = settings.WAHA_API_KEY
+
             async with httpx.AsyncClient(timeout=30.0) as client:
                 resp = await client.get(url, headers=headers)
                 if resp.status_code == 200:

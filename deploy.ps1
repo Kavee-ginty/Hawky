@@ -1,30 +1,11 @@
-﻿Write-Host "==========================================" -ForegroundColor Cyan
-Write-Host "     Deploying Hawky Updates to VPS       " -ForegroundColor Cyan
-Write-Host "==========================================" -ForegroundColor Cyan
-Write-Host ""
-
-$keyPath = "D:\Hawky\REDACTED"
-$vpsHost = "REDACTED"
-$remoteDir = "/home/kaveesha/Hawky"
-
-Write-Host "[1/3] Uploading updated application files..." -ForegroundColor Yellow
-scp -i "$keyPath" -o StrictHostKeyChecking=no -r app Dockerfile docker-compose.yml requirements.txt "${vpsHost}:${remoteDir}/"
-
-if ($LASTEXITCODE -ne 0) {
-    Write-Host "❌ Failed to upload files via SCP. Please check your connection." -ForegroundColor Red
-    exit 1
+$ErrorActionPreference = 'Stop'
+Push-Location $PSScriptRoot
+try {
+    scp -o StrictHostKeyChecking=yes -r app Dockerfile docker-compose.yml requirements.txt hawky:Hawky/
+    if ($LASTEXITCODE -ne 0) { throw 'Upload failed. Check the hawky SSH alias and verified host key.' }
+    ssh -o StrictHostKeyChecking=yes hawky 'cd ~/Hawky && docker compose config --quiet && docker compose up -d --build'
+    if ($LASTEXITCODE -ne 0) { throw 'Deployment failed. Check the server configuration.' }
+    Write-Host 'Hawky updated.'
+} finally {
+    Pop-Location
 }
-
-Write-Host "[2/3] Rebuilding and restarting containers on VPS..." -ForegroundColor Yellow
-ssh -i "$keyPath" -o StrictHostKeyChecking=no "$vpsHost" "cd $remoteDir && docker compose build app && docker compose up -d app"
-
-if ($LASTEXITCODE -ne 0) {
-    Write-Host "❌ Failed to restart containers on VPS." -ForegroundColor Red
-    exit 1
-}
-
-Write-Host ""
-Write-Host "==========================================" -ForegroundColor Green
-Write-Host "  ✅ Deploy Complete! Hawky is updated.   " -ForegroundColor Green
-Write-Host "==========================================" -ForegroundColor Green
-Write-Host "Monitor Logs: http://REDACTED:8000/logs" -ForegroundColor Cyan

@@ -164,8 +164,8 @@ const bridgeStartTime = Math.floor(Date.now() / 1000);
 
             const payload = {
                 event: 'message',
-                botLid: sock?.user?.lid || 'REDACTED',
-                botJid: sock?.user?.id || 'REDACTED:2@s.whatsapp.net',
+                botLid: sock?.user?.lid || '',
+                botJid: sock?.user?.id || '',
                 data: {
                     id: messageId,
                     timestamp: msgTimestamp || Math.floor(Date.now() / 1000),
@@ -285,7 +285,7 @@ app.get('/', (req, res) => {
                     <div class="badge">🟢 ONLINE & CONNECTED</div>
                     <h1>🦅 Hawky WhatsApp Agent</h1>
                     <p>Your WhatsApp number is connected and actively listening for group mentions.</p>
-                    <p>Tag <b>@REDACTED</b> in your project planning group to start managing tasks!</p>
+                    <p>Tag <b>@Hawky</b> in your project planning group to start managing tasks!</p>
                 </div>
             </body>
             </html>
@@ -334,7 +334,7 @@ app.get('/', (req, res) => {
                     <img src="${currentQRImage}" alt="Scan WhatsApp QR" />
                 </div>
                 <ol>
-                    <li>Open <b>WhatsApp</b> on your phone (+REDACTED)</li>
+                    <li>Open <b>WhatsApp</b> on the bot phone</li>
                     <li>Tap <b>Settings / Menu (⋮)</b> &rarr; <b>Linked Devices</b></li>
                     <li>Tap <b>Link a Device</b> and scan this QR code</li>
                 </ol>
@@ -349,7 +349,7 @@ app.get('/qr', (req, res) => {
     res.redirect('/');
 });
 
-app.listen(PORT, () => {
+app.listen(PORT, "127.0.0.1", () => {
     console.log(`\n🚀 WhatsApp Bridge running on http://localhost:${PORT}`);
     startWhatsApp();
 });

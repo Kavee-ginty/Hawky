@@ -1,13 +1,3 @@
----
-title: Hawky AI Project Manager
-emoji: 🦅
-colorFrom: blue
-colorTo: indigo
-sdk: docker
-app_port: 7860
-pinned: false
----
-
 # 🦅 Hawky
 
 **Manage Notion tasks from your WhatsApp group.**
@@ -74,6 +64,9 @@ Create an [internal Notion integration](https://www.notion.so/my-integrations) w
 From the repository folder, create a local `.env` file using [.env.example](.env.example) as a guide. Keep your keys private. This example uses Gemini:
 
 ```dotenv
+WAHA_DASHBOARD_USERNAME=your_local_username
+WAHA_DASHBOARD_PASSWORD=
+WAHA_API_KEY=
 BOT_PHONE_NUMBER=your_bot_number_with_country_code
 NOTION_API_KEY=your_notion_integration_secret
 NOTION_ROOT_PAGE_ID=your_parent_page_id
@@ -81,17 +74,19 @@ LLM_PROVIDER=gemini
 GEMINI_API_KEY=your_gemini_key
 ```
 
+Choose a dashboard username and use a password manager to generate separate random values for the dashboard password and gateway API key. Compose requires all three settings. Use single quotes around values containing dollar signs in your local `.env`.
+
 Use digits only for the phone number. For OpenAI, set `LLM_PROVIDER=openai` and use `OPENAI_API_KEY` instead of `GEMINI_API_KEY`. If you set `NOTION_ACCESS_TOKEN`, it takes precedence over `NOTION_API_KEY`.
 
 ### 3. Start a local test
 
-Review [docker-compose.yml](docker-compose.yml) first. Replace the preset dashboard credentials with your own. The included configuration disables gateway API authentication. For a local test, bind the two published ports to `127.0.0.1:3000:3000` and `127.0.0.1:8000:8000`. Keep the dashboard, webhook and logs off the public internet.
+[Docker Compose](docker-compose.yml) binds both services to localhost. Keep the dashboard, webhook and logs off the public internet. When upgrading, replace any previously exposed credentials and recreate both containers. Never reuse an old deployment key.
 
 ```sh
 docker compose up -d --build
 ```
 
-Open the [WhatsApp gateway dashboard](http://localhost:3000/dashboard), start the default session and scan its QR code from **Linked devices** on the bot’s phone.
+Open the [WhatsApp gateway dashboard](http://localhost:3000/dashboard), sign in with your new dashboard credentials, enter your WAHA API key if prompted, start the default session and scan its QR code from **Linked devices** on the bot’s phone.
 
 ### 4. Check the connection
 
@@ -112,3 +107,9 @@ python -m unittest discover -s tests -v
 ```
 
 </details>
+
+### Maintaining an existing server
+
+Configure an OpenSSH host alias named `hawky` in your local SSH config with the server address, user and a fresh identity file outside this repository. Verify the server fingerprint independently before connecting. Remove the old public key from authorized access on every server that trusted it and check access logs. Keep a verified recovery session open during rotation.
+
+The deployment scripts expect an existing ~/Hawky directory with a private .env on the server. Run deploy.ps1 or deploy.bat to update both services, then use vps_logs.bat for application logs. For remote dashboard access, run `ssh -L 3000:127.0.0.1:3000 -L 8000:127.0.0.1:8000 hawky` and open the local links above.

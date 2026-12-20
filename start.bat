@@ -6,7 +6,7 @@ echo ========================================================
 echo.
 
 echo [1/2] Starting Python Agent Backend on port 8000...
-start "Hawky Backend (FastAPI)" cmd /k "python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload"
+start "Hawky Backend (FastAPI)" cmd /k "python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload"
 
 echo [2/2] Starting WhatsApp Bridge on port 3000...
 start "Hawky WhatsApp Bridge" cmd /k "node bridge/server.js"

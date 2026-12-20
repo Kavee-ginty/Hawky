@@ -17,6 +17,7 @@ class TestUseCaseSimulation(unittest.IsolatedAsyncioTestCase):
         self.chat_id = "120363999999999999@g.us"
         group_page_manager._cache.clear()
 
+    @patch("app.page_manager.settings.NOTION_API_KEY", "test-only")
     async def test_step_1_ensure_project_page(self):
         """Step 1: User says 'create a database/project called NutriLens'"""
         with patch.object(group_page_manager, "_search_group_page", new_callable=AsyncMock) as mock_search, \

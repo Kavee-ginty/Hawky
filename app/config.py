@@ -9,7 +9,7 @@ class Settings(BaseSettings):
     WAHA_BASE_URL: str = "http://localhost:3000"
     WAHA_API_KEY: Optional[str] = None
     BOT_PHONE_NUMBER: str = ""
-    BOT_LID: str = "REDACTED"
+    BOT_LID: str = ""
 
     # LLM Settings
     LLM_PROVIDER: str = "gemini"  # 'gemini' or 'openai'
