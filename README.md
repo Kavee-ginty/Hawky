@@ -8,172 +8,107 @@ app_port: 7860
 pinned: false
 ---
 
-# 🦅 Hawky — WhatsApp Project Management Agent
+# 🦅 Hawky
 
-An autonomous WhatsApp group assistant that bridges project planning chats directly with **Notion**. Team members can tag the bot to log tasks, update statuses, upload files, and check progress using plain English.
+**Manage Notion tasks from your WhatsApp group.**
 
----
+Your team agrees on ten things in the group chat. By the next morning, the list is buried under new messages. With Hawky, you can turn that list into tasks in Notion and check who’s doing what without leaving WhatsApp.
 
-## ⚡ Key Features
+Hawky is a self-hosted project assistant. One person sets it up for the group. Once it’s connected, everyone can use it from the chat.
 
-- **Ponytail Minimalist Architecture**: Ultra-lean, zero boilerplate, leverages Notion's existing database/UI so no custom web interface or database maintenance is needed.
-- **Safest Stack & Anti-Ban Protocol**:
-  - **Mention-Only Filtering**: Never parses untagged group chatter.
-  - **Rate Limiting & Deduplication**: Prevents spam loops and protects account health.
-  - **Typing Indicator Emulation**: Simulates human response delays before replying.
-- **Native LLM Tool Calling**: Supports **Google Gemini** (default: gemini-2.0-flash) and **OpenAI** (gpt-4o).
-- **Multi-Tier Intent Classifier**: Sub-millisecond regex fast-path for common actions + lightweight LLM classifier fallback with dynamic tool scoping to minimize latency and token usage.
-- **Context-Aware Rolling Memory**: Resolves references from the last 12 chat messages (e.g., _\"@Hawky log the bug mentioned above\"_).
-- **Knowledge-Graph Indexed (Graphify)**: Comes with an interactive AST/semantic topology map in graphify-out/graph.html.
+## Try it in your group
 
----
+Imagine you’re getting ready for a project demo. You need to finish the slides, record a walkthrough and test the microphone. Send one message:
 
-## 🏗️ Architecture
+> @Hawky create tasks: Finish the slides, Record a walkthrough, Test the microphone
 
-`
-[WhatsApp Group Chat]
-        │  (Tag: "@Hawky create task: Mobile login flow")
-        ▼
-[WAHA Gateway (Docker:3000)]
-        │  (Webhook POST /webhook)
-        ▼
-[FastAPI Agent Server (:8000)]
-        ├── Mention Guard & Deduplicator
-        ├── Rolling Memory Context Buffer
-        ▼
-[LLM Agent with Tool Calling (Gemini / OpenAI)]
-        │
-        ├──► create_task()
-        ├──► update_task_status()
-        ├──► query_tasks()
-        ├──► log_progress()
-        ├──► attach_file_to_task()
-        └──► get_project_summary()
-        │
-        ▼
-[Notion Database API] (Creates card, updates status, attaches files)
-        │
-        ▼
-[WhatsApp Group Reply] ("✅ Task 'Mobile login flow' created in Notion!")
-`
+Hawky creates the tasks on your group’s Notion page and replies in the chat. Once your teammates are registered, you can assign the work:
 
----
+> @Hawky assign Alice to Finish the slides and Bob to Test the microphone
 
-## 🚀 Quick Setup (3 Steps)
+Before the demo, ask:
 
-### Step 1: Set up Notion Database
-1. Go to [Notion Integrations](https://www.notion.so/my-integrations) and click **New integration** (name it Hawky Bot). Copy the **Internal Integration Secret** (NOTION_API_KEY).
-2. In Notion, create a new Database (table or board view) with these properties:
-   - Name (Title)
-   - Status (Select or Status: Not Started, In Progress, Done, Blocked)
-   - Priority (Select: High, Medium, Low)
-   - Date (Date - optional)
-3. In your database page, click the ... menu (top right) → **Connections** / **Connect to** → Select Hawky Bot.
-4. Copy the Database ID from the URL: https://www.notion.so/{workspace}/{DATABASE_ID}?v=...
+> @Hawky what’s still in progress?
 
----
+Check Hawky’s reply to see what it recorded. If you just shared a list in the chat, ask Hawky to **add** it. Sharing a list alone doesn’t necessarily save it in Notion.
 
-### Step 2: Configure Environment Variables
-Copy .env.example to .env:
-`ash
-cp .env.example .env
-`
-Fill in your keys in .env:
-`ini
-BOT_PHONE_NUMBER=1234567890       # Your bot WhatsApp number (without +)
-GEMINI_API_KEY=your_gemini_key    # Or OPENAI_API_KEY
-NOTION_API_KEY=secret_xxxxxxx
-NOTION_DATABASE_ID=xxxxxxx
-`
+## What else can I ask?
 
----
+| I want to… | Try this in WhatsApp |
+| --- | --- |
+| See how Hawky works | `@Hawky help` |
+| Find my tasks | `@Hawky what are my tasks?` |
+| Mark a task complete | `@Hawky mark Test the microphone as done` |
+| Share an update | `@Hawky log progress on Finish the slides: First draft ready` |
+| Check the whole project | `@Hawky project summary` |
+| Find a document in Notion | `@Hawky search docs for onboarding` |
+| Turn a brief into tasks | Attach a PDF and write `@Hawky add tasks from this PDF` |
 
-### Step 3: Run with Docker Compose (Recommended)
-`ash
-docker compose up -d
-`
-1. Open the WAHA dashboard in your browser: http://localhost:3000/dashboard (user: dmin, pass: dmin).
-2. Click **Start Session** and scan the QR code using your bot's WhatsApp phone.
-3. Add the bot to your WhatsApp project group!
+You can also try Singlish. In a test with the Memora team, `@Hawky AI project summary ekak denna` brought back the team roster and showed that a task list shared in the chat hadn’t yet been saved to Notion.
 
----
+### Can I undo a change?
 
-### Alternative: Running Locally without Docker
+Reply to the **original command** with `@Hawky undo`. If Hawky finds a reversible change, the project leader can reply with `@Hawky confirm undo` or `@Hawky cancel undo`. Some actions can’t be undone.
 
-1. **Install Python dependencies**:
-   `ash
-   pip install -r requirements.txt
-   `
-2. **Start WAHA** (via Docker or standalone binary):
-   `ash
-   docker run -it --name waha -p 3000:3000 -e WAHA_WEBHOOK_URL=http://localhost:8000/webhook -e WAHA_WEBHOOK_EVENTS=message devlikeapro/waha
-   `
-3. **Start the FastAPI Agent**:
-   `ash
-   uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
-   `
+### What can Hawky see?
 
----
+Hawky keeps recent group messages in memory for context, including messages that don’t mention it. Messages may also appear in service logs. Depending on the request, Hawky can send relevant context to the configured AI provider and save project information in Notion.
 
-## 💬 WhatsApp Usage Examples
+Tell your group before connecting Hawky. Start with a test chat and give the Notion integration access only to pages the group should be able to use.
 
-| What you type in WhatsApp group | What Hawky does |
-| :--- | :--- |
-| @Hawky create task: Fix API rate limit bug, high priority | Creates task in Notion with High priority and Not Started status. |
-| @Hawky what tasks are currently in progress? | Queries Notion and lists all In Progress tasks with links. |
-| @Hawky mark 'Fix API rate limit bug' as Done | Finds the task in Notion and changes its status to Done. |
-| @Hawky log progress on 'Auth flow': finished JWT middleware | Appends a timestamped progress note inside the task page. |
-| @Hawky search workspace for 'onboarding guide' | Runs `notion_search` across Notion and connected sources. |
-| @Hawky list members in our Notion workspace | Runs `notion_get_users` to retrieve workspace collaborators. |
-| @Hawky add comment to sprint page: 'Sprint review tomorrow at 2 PM' | Adds discussion comment directly to Notion page. |
-| *(Reply to command message)* @Hawky undo | Initiates undo for that specific message and asks Project Leader for confirmation. |
-| @Hawky confirm undo | (Project Leader only) Confirms and executes rollback strictly for target message. |
-| @Hawky cancel undo | (Project Leader only) Cancels the pending undo request. |
-| @Hawky give me a project progress summary | Analyzes all tasks and returns a breakdown of completion rates and blockers. |
+## Set up Hawky for your team
 
----
+If Hawky is already in your group, send `@Hawky help` to get started. The person hosting Hawky can follow the instructions below.
 
-## 🔌 Notion MCP Tools Integration
+<details>
+<summary><strong>Host Hawky with Docker Compose</strong></summary>
 
-Hawky natively supports the complete suite of official **Notion Model Context Protocol (MCP)** tools:
+You’ll need Docker Compose, a WhatsApp account for Hawky, a Notion integration and an API key for either Google Gemini or OpenAI.
 
-- `notion_search`: Search across Notion workspace and connected integrations (Slack, Google Drive, Jira).
-- `notion_fetch`: Retrieve content from pages, databases, or `self` (workspace identity & tool access).
-- `notion_create_pages`: Create rich pages with markdown content, database templates, and icons.
-- `notion_update_page`: Property updates, batch content search-and-replace, and covers.
-- `notion_create_database`: Create structured databases with custom schemas.
-- `notion_query_data_sources`: Query databases with filters, grouping, and summaries.
-- `notion_create_comment` & `notion_get_comments`: Read and write page/block comments.
-- `notion_get_users` & `notion_get_teams`: Query team members and workspace teamspaces.
-- `notion_create_file_upload` & `notion_create_attachment`: File uploads up to 20MB & attachment linking.
-- `notion_get_async_task`: Background task polling.
+### 1. Connect a Notion page
 
-### Antigravity MCP Configuration (`mcp_config.json`)
-```json
-{
-  "mcpServers": {
-    "notion": {
-      "serverUrl": "https://mcp.notion.com/mcp"
-    }
-  }
-}
+Create an [internal Notion integration](https://www.notion.so/my-integrations) with permission to read, insert and update content. Create a parent page for your projects and add the integration under the page’s **Connections** menu. Copy the page ID from its URL. Hawky can create a project page for each WhatsApp group under this parent.
+
+### 2. Configure the assistant
+
+From the repository folder, create a local `.env` file using [.env.example](.env.example) as a guide. Keep your keys private. This example uses Gemini:
+
+```dotenv
+BOT_PHONE_NUMBER=your_bot_number_with_country_code
+NOTION_API_KEY=your_notion_integration_secret
+NOTION_ROOT_PAGE_ID=your_parent_page_id
+LLM_PROVIDER=gemini
+GEMINI_API_KEY=your_gemini_key
 ```
 
----
+Use digits only for the phone number. For OpenAI, set `LLM_PROVIDER=openai` and use `OPENAI_API_KEY` instead of `GEMINI_API_KEY`. If you set `NOTION_ACCESS_TOKEN`, it takes precedence over `NOTION_API_KEY`.
 
-## 🧪 Running Automated Tests
+### 3. Start a local test
 
-Run the test suite with Python's built-in unittest:
-`ash
+Review [docker-compose.yml](docker-compose.yml) first. Replace the preset dashboard credentials with your own. The included configuration disables gateway API authentication. For a local test, bind the two published ports to `127.0.0.1:3000:3000` and `127.0.0.1:8000:8000`. Keep the dashboard, webhook and logs off the public internet.
+
+```sh
+docker compose up -d --build
+```
+
+Open the [WhatsApp gateway dashboard](http://localhost:3000/dashboard), start the default session and scan its QR code from **Linked devices** on the bot’s phone.
+
+### 4. Check the connection
+
+Open the [local health page](http://localhost:8000/health) and check both `waha_bridge` and `notion_configured`. Add Hawky to a test group, send `@Hawky help`, then create a sample task and check that it appears in Notion.
+
+</details>
+
+<details>
+<summary><strong>For contributors</strong></summary>
+
+The WhatsApp gateway forwards messages to the [Python app](app/main.py). The [agent](app/agent.py) interprets requests and calls [Notion tools](app/notion_tool.py). The [page manager](app/page_manager.py) links each group to its project page.
+
+Run the tests from the repository folder in a Python virtual environment:
+
+```sh
+python -m pip install -r requirements.txt
 python -m unittest discover -s tests -v
-`
+```
 
----
-
-## 🗺️ Knowledge Graph (Graphify)
-
-The codebase is indexed with **Graphify**. You can explore the interactive visual architecture map by opening:
-`
-graphify-out/graph.html
-`
-Or reading the audit report in **graphify-out/GRAPH_REPORT.md**.
+</details>
